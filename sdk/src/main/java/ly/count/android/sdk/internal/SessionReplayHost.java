@@ -26,20 +26,12 @@ public interface SessionReplayHost {
     @NonNull Context context();
 
     /**
-     * Whether the user may be recorded now: the "session_replay" consent is given, tracking is on and the device ID
+     * Whether the user may be recorded now: the "session-replay" consent is given, tracking is on and the device ID
      * is not a temporary one.
      *
      * @return true when recording is allowed
      */
     boolean isRecordingAllowed();
-
-    /**
-     * Whether the "session_replay" consent is given now. Recordings, also the ones kept from an earlier run, are sent
-     * only while it is.
-     *
-     * @return true when it is given
-     */
-    boolean isConsentGiven();
 
     /**
      * The Session Replay settings ("rec" and the keys that start with "rec_") of the SDK behavior settings in use.
@@ -72,7 +64,7 @@ public interface SessionReplayHost {
 
     /**
      * Records an event of the library into the event queue, outside the chain of the app's own events, while the
-     * "session_replay" consent is given. A tap, "[CLY]_action", also needs the "clicks" consent.
+     * "session-replay" consent is given.
      *
      * @param key the key of the event
      * @param segmentation the segmentation of the event
@@ -118,7 +110,7 @@ public interface SessionReplayHost {
     /**
      * Whether the SDK may send to the server now.
      *
-     * @return false while networking is turned off
+     * @return false while networking is turned off and in the offline (temporary ID) mode
      */
     boolean isNetworkingAllowed();
 

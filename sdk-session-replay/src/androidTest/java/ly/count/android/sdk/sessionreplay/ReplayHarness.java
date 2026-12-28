@@ -37,13 +37,16 @@ final class ReplayHarness {
         return new JSONObject().put("rec", true).put("rec_sr", 1).put("rec_st", study);
     }
 
+    /** Whether no window can be read, as while one is opened */
+    volatile boolean hasNoWindows;
+
     /** The windows of the test activity, as the library reads them */
     final class Screens implements ScreenSource {
         private String lastName = "";
         private int nameCount;
 
         @NonNull @Override public List<View> windowRoots() {
-            return Collections.singletonList(activity.getWindow().getDecorView());
+            return hasNoWindows ? Collections.<View>emptyList() : Collections.singletonList(activity.getWindow().getDecorView());
         }
 
         @NonNull @Override public String currentViewName() {
@@ -64,15 +67,16 @@ final class ReplayHarness {
     }
 
     /**
-     * Makes a controller that records the test activity and tells it the activity is shown.
+     * Makes a controller that records the test activity, gets its touches and is told the activity is shown.
      *
      * @param host the host it uses
      * @return the controller
      */
     SessionReplayController start(@NonNull final FakeHost host) throws Exception {
         final SessionReplayController controller = new SessionReplayController(activity, host, new Screens(), host.directory, false);
+        activity.controller = controller;
         onMain(() -> {
-            controller.onActivityResumed(activity);
+            controller.onActivityResumed();
             controller.ensureCapture();
             return null;
         });
@@ -104,6 +108,7 @@ final class ReplayHarness {
             view.getLocationOnScreen(onScreen);
             return new int[] { onScreen[0] + view.getWidth() / 2, onScreen[1] + view.getHeight() / 2 };
         });
+        activity.tapped = view;
         long down = SystemClock.uptimeMillis();
         instrumentation.sendPointerSync(MotionEvent.obtain(down, down, MotionEvent.ACTION_DOWN, location[0], location[1], 0));
         instrumentation.sendPointerSync(MotionEvent.obtain(down, down + 50, MotionEvent.ACTION_UP, location[0], location[1], 0));

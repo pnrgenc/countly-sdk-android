@@ -2,6 +2,9 @@ package ly.count.android.sdk;
 
 import android.app.Activity;
 import android.content.Context;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.Window;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import java.io.File;
@@ -86,6 +89,24 @@ final class ModuleSessionReplay extends ModuleBase {
         }
     }
 
+    /**
+     * Tells the library of a touch in the window of an activity.
+     *
+     * @param event the touch
+     * @param window the window
+     * @return true when the library asks for the tap and the rage clicks, false also without the library
+     */
+    boolean onTouch(@NonNull MotionEvent event, @NonNull Window window) {
+        return hooks != null && hooks.onTouch(event, window);
+    }
+
+    /** Tells the library of a tap, see {@link SessionReplayHooks#onTap(View, Map, long)}. */
+    void onTap(@NonNull View element, @NonNull Map<String, Object> segmentation, long timestampMs) {
+        if (hooks != null) {
+            hooks.onTap(element, segmentation, timestampMs);
+        }
+    }
+
     @Override
     void onConsentChanged(@NonNull final List<String> consentChangeDelta, final boolean newConsent, @NonNull final ModuleConsent.ConsentChangeSource changeSource) {
         if (hooks != null && consentChangeDelta.contains(Countly.CountlyFeatureNames.sessionReplay)) {
@@ -100,10 +121,18 @@ final class ModuleSessionReplay extends ModuleBase {
         }
     }
 
+    /** Called before the device ID of another user is set: what that user does is no part of the stream recorded until now. */
+    void onUserLeaves() {
+        ConnectionQueue connectionQueue = _cly.connectionQueue_;
+        if (hooks != null && connectionQueue != null) {
+            connectionQueue.recordingStreamId.set(null);
+        }
+    }
+
     @Override
     void deviceIdChanged(boolean withoutMerge) {
         if (hooks != null) {
-            hooks.onDeviceIdChanged();
+            hooks.onDeviceIdChanged(withoutMerge);
         }
     }
 
@@ -120,7 +149,7 @@ final class ModuleSessionReplay extends ModuleBase {
     }
 
     /**
-     * Tells the library of an event the app recorded.
+     * Tells the library of an event the app recorded, or of a click event of the SDK.
      *
      * @param key the key as the app gave it
      * @param segmentation its segmentation, or null
@@ -179,10 +208,6 @@ final class ModuleSessionReplay extends ModuleBase {
             return isLive() && consentProvider.getConsent(Countly.CountlyFeatureNames.sessionReplay) && configProvider.getTrackingEnabled() && deviceId() != null;
         }
 
-        @Override public boolean isConsentGiven() {
-            return isLive() && consentProvider.getConsent(Countly.CountlyFeatureNames.sessionReplay);
-        }
-
         @Override @Nullable public JSONObject behaviorSettings() {
             ModuleConfiguration configurationModule = _cly.moduleConfiguration;
             return configurationModule != null ? configurationModule.sessionReplaySettings.get() : null;
@@ -205,11 +230,7 @@ final class ModuleSessionReplay extends ModuleBase {
         }
 
         @Override public void recordEvent(@NonNull String key, @NonNull Map<String, Object> segmentation, long timestampMs) {
-            if (!isConsentGiven()) {
-                return;
-            }
-            // the taps a study records are clicks, which have a consent of their own
-            if (ModuleEvents.ACTION_EVENT_KEY.equals(key) && !consentProvider.getConsent(Countly.CountlyFeatureNames.clicks)) {
+            if (!isLive() || !consentProvider.getConsent(Countly.CountlyFeatureNames.sessionReplay)) {
                 return;
             }
 
@@ -278,7 +299,7 @@ final class ModuleSessionReplay extends ModuleBase {
         }
 
         @Override public boolean isNetworkingAllowed() {
-            return configProvider.getNetworkingEnabled();
+            return isLive() && configProvider.getNetworkingEnabled() && !deviceIdProvider.isTemporaryIdEnabled();
         }
 
         @Override public int socketTag() {
@@ -286,7 +307,7 @@ final class ModuleSessionReplay extends ModuleBase {
         }
 
         @Override @NonNull public HttpURLConnection openConnection(@NonNull URL url) throws IOException {
-            return requestQueueProvider.createConnectionProcessor().openConnection(url);
+            return requestQueueProvider.createConnectionProcessor().urlConnectionForRecording(url);
         }
 
         @Override @NonNull public String signedQuery(@NonNull String query) {

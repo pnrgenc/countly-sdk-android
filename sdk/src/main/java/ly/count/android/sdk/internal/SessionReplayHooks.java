@@ -1,6 +1,9 @@
 package ly.count.android.sdk.internal;
 
 import android.app.Activity;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.Window;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.annotation.RestrictTo;
@@ -42,7 +45,27 @@ public interface SessionReplayHooks {
     void onActivityDestroyed(@NonNull Activity activity);
 
     /**
-     * The "session_replay" consent was given or withdrawn.
+     * The window of an activity got a touch, which the app gets after this call. Called on the main thread.
+     *
+     * @param event the touch, which is not to be changed or kept
+     * @param window the window
+     * @return true when the SDK should find the tap this touch can be, for {@link #onTap(View, Map, long)} and for rage
+     * clicks, also in an app that did not turn those on
+     */
+    boolean onTouch(@NonNull MotionEvent event, @NonNull Window window);
+
+    /**
+     * The user tapped a view, with a touch {@link #onTouch(MotionEvent, Window)} asked for from its start to its end. The
+     * app gets the tap after this call. Called on the main thread.
+     *
+     * @param element the view that was meant: the one that reacts to the tap, or the topmost one when none does
+     * @param segmentation the tap as a click event tells it: "x", "y", "width", "height", "view" and "sel"
+     * @param timestampMs when it happened, in milliseconds since the epoch
+     */
+    void onTap(@NonNull View element, @NonNull Map<String, Object> segmentation, long timestampMs);
+
+    /**
+     * The "session-replay" consent was given or withdrawn.
      *
      * @param given true when it was given
      */
@@ -51,12 +74,16 @@ public interface SessionReplayHooks {
     /** The SDK behavior settings in use changed, also when a setting went back to its default */
     void onSettingsChanged();
 
-    /** The device ID changed */
-    void onDeviceIdChanged();
+    /**
+     * The device ID changed, also when the offline (temporary ID) mode ends.
+     *
+     * @param withoutMerge true when another user goes on, false when it is the same one with another device ID
+     */
+    void onDeviceIdChanged(boolean withoutMerge);
 
     /**
      * The user goes on with another device ID, and the server merges the one they had into it. Called before
-     * {@link #onDeviceIdChanged()}.
+     * {@link #onDeviceIdChanged(boolean)}.
      *
      * @param oldDeviceId the device ID before the merge
      * @param newDeviceId the device ID now
@@ -64,7 +91,7 @@ public interface SessionReplayHooks {
     void onDeviceIdMerged(@NonNull String oldDeviceId, @NonNull String newDeviceId);
 
     /**
-     * The app recorded an event.
+     * An event was recorded: one of the app, or a click event of the SDK, "[CLY]_action", such as a rage click.
      *
      * @param key the key as the app gave it, before it is cut to the key length limit
      * @param segmentation its segmentation, or null when it has none

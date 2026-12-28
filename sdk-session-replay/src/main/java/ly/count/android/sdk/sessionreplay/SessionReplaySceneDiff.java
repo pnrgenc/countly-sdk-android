@@ -20,19 +20,33 @@ final class SessionReplaySceneDiff {
     /** The nodes in the order a player draws them in: as the last whole scene had them, with nodes sent since drawn last */
     private List<Integer> shownOrder;
 
-    /**
-     * Whether a node was in the scene sent last.
-     *
-     * @param id the ID of the node
-     * @return true when the player has it
-     */
-    boolean wasSent(int id) {
-        return lastScene != null && lastScene.containsKey(id);
-    }
-
     /** The scene sent last, by the IDs of its nodes, or an empty one */
     @NonNull Map<Integer, List<Object>> sentScene() {
         return lastScene != null ? lastScene : Collections.<Integer, List<Object>>emptyMap();
+    }
+
+    /**
+     * The texts of some nodes and of what is in them.
+     *
+     * @param ids nodes of the scene sent last, to which those in them are added
+     * @return the texts in the order they are drawn, joined by a space
+     */
+    @NonNull String textsOf(@NonNull Set<Integer> ids) {
+        if (ids.isEmpty()) {
+            return "";
+        }
+        StringBuilder texts = new StringBuilder();
+        for (Integer id : lastOrder) {
+            List<Object> node = lastScene.get(id);
+            if (ids.contains((Integer) node.get(SessionReplayRecorder.NODE_PARENT))) {
+                ids.add(id);
+            }
+            Object text = ids.contains(id) ? node.get(SessionReplayRecorder.NODE_TEXT) : null;
+            if (text != null) {
+                texts.append(texts.length() > 0 ? " " : "").append(text);
+            }
+        }
+        return texts.toString();
     }
 
     /**
