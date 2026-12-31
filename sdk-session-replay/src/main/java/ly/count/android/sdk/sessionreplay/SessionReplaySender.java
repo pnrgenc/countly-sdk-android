@@ -6,6 +6,7 @@ import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 import java.util.concurrent.Executor;
+import ly.count.android.sdk.internal.DeviceIdentity;
 import ly.count.android.sdk.internal.SessionReplayHost;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -20,7 +21,6 @@ final class SessionReplaySender {
     private final SessionReplayHost host;
     private final SessionReplayUploader uploader;
     private final Executor packThread;
-    private final String stream;
     // the app that is recorded for, and what is hidden, as each chunk is sent with
     @Nullable private JSONObject owner;
 
@@ -30,13 +30,11 @@ final class SessionReplaySender {
      * @param host the SDK the recordings are sent for
      * @param uploader where the chunks go
      * @param packThread the thread chunks are packed on
-     * @param stream the stream of this run
      */
-    SessionReplaySender(@NonNull SessionReplayHost host, @NonNull SessionReplayUploader uploader, @NonNull Executor packThread, @NonNull String stream) {
+    SessionReplaySender(@NonNull SessionReplayHost host, @NonNull SessionReplayUploader uploader, @NonNull Executor packThread) {
         this.host = host;
         this.uploader = uploader;
         this.packThread = packThread;
-        this.stream = stream;
     }
 
     /**
@@ -66,8 +64,7 @@ final class SessionReplaySender {
         if (chunks.isEmpty() || meta == null) {
             return;
         }
-        final String recordingId = recording.id;
-        final String deviceIdNow = host.deviceId();
+        final DeviceIdentity deviceIdNow = host.deviceId();
         final JSONObject ownerNow = owner;
         onPackThread(new Runnable() {
             @Override public void run() {
@@ -75,7 +72,7 @@ final class SessionReplaySender {
                 long t0 = kept.get(0).t0;
                 startOn(meta, kept.get(0));
                 for (int index = 0; index < kept.size(); index++) {
-                    write(kept.get(index), recordingId, meta, t0, deviceIdNow, ownerNow, index, index == kept.size() - 1);
+                    write(kept.get(index), recording, meta, t0, deviceIdNow, ownerNow, index, index == kept.size() - 1);
                 }
             }
         });
@@ -99,13 +96,12 @@ final class SessionReplaySender {
             host.log().w("[SessionReplayController] a recording chunk could not be packed and is dropped, sequence: [" + sequence + "]");
             return;
         }
-        final String recordingId = recording.id;
         final long t0 = recording.t0;
-        final String deviceIdNow = host.deviceId();
+        final DeviceIdentity deviceIdNow = host.deviceId();
         final JSONObject ownerNow = owner;
         onPackThread(new Runnable() {
             @Override public void run() {
-                write(chunk, recordingId, meta, t0, deviceIdNow, ownerNow, sequence, isFinal);
+                write(chunk, recording, meta, t0, deviceIdNow, ownerNow, sequence, isFinal);
             }
         });
     }
@@ -139,6 +135,7 @@ final class SessionReplaySender {
             meta.put("recorder", SessionReplayChunk.recorderInfo());
             meta.put("platform", PLATFORM);
             meta.put("screen", screen);
+            meta.put("settings", recording.settings);
             if (recording.studyId != null) {
                 meta.put("study", recording.studyId);
             }
@@ -152,8 +149,8 @@ final class SessionReplaySender {
     }
 
     /** Packs a chunk into its envelope and hands it to the uploader. Pack thread only. */
-    private void write(@NonNull SessionReplayChunk chunk, @NonNull String recordingId, @NonNull JSONObject meta, long t0, @Nullable String deviceIdNow, @Nullable JSONObject ownerNow, int sequence, boolean isFinal) {
-        byte[] packed = chunk.envelope(recordingId, stream, sequence);
+    private void write(@NonNull SessionReplayChunk chunk, @NonNull SessionReplayRecording recording, @NonNull JSONObject meta, long t0, @Nullable DeviceIdentity deviceIdNow, @Nullable JSONObject ownerNow, int sequence, boolean isFinal) {
+        byte[] packed = chunk.envelope(recording.id, recording.stream, sequence);
         String metaText;
         try {
             metaText = meta.put("t0", t0).toString();
@@ -165,12 +162,12 @@ final class SessionReplaySender {
             host.log().w("[SessionReplayController] a recording chunk could not be packed and is dropped, sequence: [" + sequence + "]");
             return;
         }
-        String recordedDeviceId = chunk.deviceId != null ? chunk.deviceId : deviceIdNow;
-        uploader.addChunk(packed, recordedDeviceId, recordingId, stream, sequence, isFinal, chunk.t0, chunk.t1, metaText, ownerNow);
+        DeviceIdentity recordedDeviceId = chunk.deviceId != null ? chunk.deviceId : deviceIdNow;
+        uploader.addChunk(packed, recordedDeviceId, recording.id, recording.stream, sequence, isFinal, chunk.t0, chunk.t1, metaText, ownerNow);
     }
 
     /** Runs work on the pack thread, unless recording was shut down */
-    private void onPackThread(@NonNull Runnable work) {
+    void onPackThread(@NonNull Runnable work) {
         try {
             packThread.execute(work);
         } catch (RuntimeException ignored) {

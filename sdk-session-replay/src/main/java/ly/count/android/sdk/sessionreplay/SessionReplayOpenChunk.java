@@ -4,6 +4,7 @@ import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import java.util.ArrayList;
 import java.util.List;
+import ly.count.android.sdk.internal.DeviceIdentity;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -11,13 +12,14 @@ import org.json.JSONObject;
 /** The chunk that is being filled: its frames and the tracks of its overlay. Main thread only. */
 final class SessionReplayOpenChunk {
     long t0;
-    @Nullable String deviceId;
+    @Nullable DeviceIdentity deviceId;
     JSONObject screen;
     List<List<Object>> frames = new ArrayList<>();
     JSONArray pointer = new JSONArray();
     final JSONArray viewport = new JSONArray();
     final JSONArray visibility = new JSONArray();
     final JSONArray location = new JSONArray();
+    final List<SessionReplayClick> clicks = new ArrayList<>();
     private int screenWidth;
     private int screenHeight;
     @Nullable private String viewName;
@@ -31,7 +33,7 @@ final class SessionReplayOpenChunk {
      * @param viewName the view the user is on
      * @return the chunk
      */
-    @NonNull static SessionReplayOpenChunk begin(long now, @Nullable String deviceId, @NonNull JSONObject screen, @NonNull String viewName) {
+    @NonNull static SessionReplayOpenChunk begin(long now, @Nullable DeviceIdentity deviceId, @NonNull JSONObject screen, @NonNull String viewName) {
         SessionReplayOpenChunk chunk = new SessionReplayOpenChunk();
         chunk.t0 = now;
         chunk.deviceId = deviceId;
@@ -120,6 +122,7 @@ final class SessionReplayOpenChunk {
     void dropSince(long since) {
         frames = framesUntil(frames, since);
         pointer = entriesUntil(pointer, since);
+        SessionReplayClick.dropSince(clicks, since);
     }
 
     /**
@@ -146,6 +149,7 @@ final class SessionReplayOpenChunk {
             chunk.overlay.put("visibility", visibility);
             chunk.overlay.put("location", location);
             chunk.frames = frames;
+            chunk.clicks = clicks;
             chunk.captureMs = captureMs;
             return chunk;
         } catch (JSONException e) {

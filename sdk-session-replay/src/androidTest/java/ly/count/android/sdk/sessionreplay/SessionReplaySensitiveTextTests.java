@@ -23,7 +23,6 @@ import org.junit.runner.RunWith;
 public class SessionReplaySensitiveTextTests {
     private ReplayHarness harness;
     private final FakeHost host = new FakeHost();
-    private SessionReplayController controller;
 
     @Before
     public void setUp() {
@@ -32,9 +31,6 @@ public class SessionReplaySensitiveTextTests {
 
     @After
     public void tearDown() {
-        if (controller != null) {
-            controller.shutdown(true);
-        }
         harness.finish();
         TestFiles.deleteRecursively(host.directory);
     }
@@ -80,7 +76,7 @@ public class SessionReplaySensitiveTextTests {
         });
         harness.show(screen);
         SessionReplayRecorder recorder = new SessionReplayRecorder();
-        recorder.followTextSettings(SessionReplaySettings.resolve(host.settings, false, 0));
+        recorder.followTextSettings(SessionReplaySettings.resolve(host.settings, null, 0));
         String shown = harness.onMain(() -> recorder.captureFrame(Collections.singletonList(screen.getRootView()), true, 1).toString());
         for (String text : new String[] { "Your or*** ** ** *** ***", "Bala*** *****", "Write to [email]", "Shown in whole", "Sear** *** ****", "Conti*** ** *******" }) {
             Assert.assertTrue(text + " in " + shown, shown.contains(text));
@@ -90,19 +86,12 @@ public class SessionReplaySensitiveTextTests {
         }
 
         host.settings.put("rec_part", "end");
-        Assert.assertTrue("what showed before is dropped", recorder.followTextSettings(SessionReplaySettings.resolve(host.settings, false, 0)));
+        Assert.assertTrue("what showed before is dropped", recorder.followTextSettings(SessionReplaySettings.resolve(host.settings, null, 0)));
         String end = harness.onMain(() -> recorder.captureFrame(Collections.singletonList(screen.getRootView()), true, 2).toString());
         Assert.assertTrue(end, end.contains("**** ***** ** ** its way") && end.contains("******* *****"));
         recorder.hides = SessionReplayHiddenScreens.TEXT;
         String ruled = harness.onMain(() -> recorder.captureFrame(Collections.singletonList(screen.getRootView()), true, 3).toString());
         Assert.assertFalse(ruled, ruled.contains("way") || ruled.contains("whole"));
-
-        host.settings.remove("rec_part");
-        controller = harness.start(host);
-        Thread.sleep(600);
-        harness.tap(buy);
-        ReplayHarness.waitUntil("the tap", () -> !host.eventsWithKey("[CLY]_action").isEmpty());
-        Assert.assertEquals("Conti*** ** *******", host.eventsWithKey("[CLY]_action").get(0).segmentation.get("txt"));
     }
 
     /** The examples every SDK that records shares */
@@ -186,15 +175,12 @@ public class SessionReplaySensitiveTextTests {
         Assert.assertTrue(shown.length() > 200);
     }
 
-    /** What a recording and a tap say of a screen, by the privacy setting and by a rule of the screen */
+    /** What a recording says of a screen, by the privacy setting and by a rule of the screen */
     @Test
     public void aScreen_showsOnlyWhatItWas() throws Exception {
         List<JSONObject> ways = Arrays.asList(ReplayHarness.studySettings().put("rec_mask", "sensitive"),
             ReplayHarness.studySettings().put("rec_scr", new JSONArray("[{\"v\":\"Order*\",\"m\":\"sensitive\"}]")));
         for (JSONObject way : ways) {
-            FakeHost started = new FakeHost();
-            started.settings = way;
-            harness.viewName = "OrderDone";
             Button call = harness.onMain(() -> {
                 Button made = new Button(harness.activity);
                 made.setAllCaps(false);
@@ -223,21 +209,13 @@ public class SessionReplaySensitiveTextTests {
             });
             harness.show(screen);
             SessionReplayRecorder recorder = new SessionReplayRecorder();
-            recorder.followTextSettings(SessionReplaySettings.resolve(way, false, System.currentTimeMillis()));
-            recorder.hides = SessionReplayHiddenScreens.hiddenOn(SessionReplaySettings.resolve(way, false, 0).hiddenScreens, Collections.singletonList("OrderDone"));
+            recorder.followTextSettings(SessionReplaySettings.resolve(way, null, System.currentTimeMillis()));
+            recorder.hides = SessionReplayHiddenScreens.hiddenOn(SessionReplaySettings.resolve(way, null, 0).hiddenScreens, Collections.singletonList("OrderDone"));
             String shown = harness.onMain(() -> recorder.captureFrame(Collections.singletonList(screen.getRootView()), true, 1).toString());
             Assert.assertTrue(shown, shown.contains("Order 12500 was sent to [email]"));
             Assert.assertTrue(shown, shown.contains("Call [phone]"));
             Assert.assertTrue(shown, shown.contains("[card]"));
             Assert.assertFalse(shown, shown.contains("@") || shown.contains("1111"));
-
-            controller = harness.start(started);
-            Thread.sleep(600);
-            harness.tap(call);
-            ReplayHarness.waitUntil("the tap", () -> !started.eventsWithKey("[CLY]_action").isEmpty());
-            Assert.assertEquals("Call [phone]", started.eventsWithKey("[CLY]_action").get(0).segmentation.get("txt"));
-            controller.shutdown(true);
-            TestFiles.deleteRecursively(started.directory);
         }
     }
 
@@ -290,7 +268,7 @@ public class SessionReplaySensitiveTextTests {
         });
         harness.show(screen);
         SessionReplayRecorder recorder = new SessionReplayRecorder();
-        recorder.followTextSettings(SessionReplaySettings.resolve(host.settings, false, 0));
+        recorder.followTextSettings(SessionReplaySettings.resolve(host.settings, null, 0));
         String shown = harness.onMain(() -> recorder.captureFrame(Collections.singletonList(screen.getRootView()), true, 1).toString());
         for (String text : new String[] { "Our prices", "Write to [email]", "Buy now" }) {
             Assert.assertTrue(shown, shown.contains(text));
@@ -306,28 +284,20 @@ public class SessionReplaySensitiveTextTests {
         replay.unshowView(prices);
         String again = harness.onMain(() -> recorder.captureFrame(Collections.singletonList(screen.getRootView()), true, 3).toString());
         Assert.assertFalse(again, again.contains("prices") || again.contains("Buy"));
-        replay.showView(prices);
-
-        controller = harness.start(host);
-        Thread.sleep(600);
-        harness.tap(buy);
-        ReplayHarness.waitUntil("the tap", () -> !host.eventsWithKey("[CLY]_action").isEmpty());
-        Assert.assertEquals("Buy now", host.eventsWithKey("[CLY]_action").get(0).segmentation.get("txt"));
     }
 
     @Test
     public void hidingMoreFromNowOn_saysSo() throws Exception {
         SessionReplayRecorder recorder = new SessionReplayRecorder();
-        SessionReplaySettings open = new SessionReplaySettings();
-        SessionReplaySettings sensitive = SessionReplaySettings.resolve(new JSONObject().put("rec_mask", "sensitive"), false, 0);
-        SessionReplaySettings strict = SessionReplaySettings.resolve(new JSONObject().put("rec_mask", "strict"), false, 0);
+        SessionReplaySettings open = SessionReplaySettings.resolve(new JSONObject().put("rec_mask", "inputs"), null, 0);
+        SessionReplaySettings sensitive = SessionReplaySettings.resolve(new JSONObject().put("rec_mask", "sensitive"), null, 0);
+        SessionReplaySettings strict = SessionReplaySettings.resolve(new JSONObject().put("rec_mask", "strict"), null, 0);
         Assert.assertFalse(recorder.followTextSettings(open));
         Assert.assertTrue(recorder.followTextSettings(sensitive));
         Assert.assertFalse(recorder.followTextSettings(sensitive));
         Assert.assertTrue(recorder.followTextSettings(strict));
         Assert.assertFalse(recorder.followTextSettings(sensitive));
         Assert.assertEquals(SessionReplayHiddenScreens.SENSITIVE, recorder.hidesOfTexts());
-        Assert.assertTrue("a developer who masks every text keeps it", SessionReplaySettings.resolve(new JSONObject().put("rec_mask", "sensitive"), true, 0).maskAllText);
     }
 
     @Test

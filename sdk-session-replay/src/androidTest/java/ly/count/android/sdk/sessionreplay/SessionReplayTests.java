@@ -30,11 +30,14 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import org.junit.After;
@@ -106,10 +109,12 @@ public class SessionReplayTests {
 
     // Settings of the server
 
+    /** Without settings, or with those of a server that says nothing of recording, recording is off */
     @Test
     public void resolve_usesDefaultsWithoutSettings() {
-        SessionReplaySettings settings = SessionReplaySettings.resolve(null, false, 0);
-        Assert.assertTrue(settings.enabled);
+        Assert.assertFalse(SessionReplaySettings.resolve(new JSONObject(), null, 0).enabled);
+        SessionReplaySettings settings = SessionReplaySettings.resolve(null, null, 0);
+        Assert.assertFalse(settings.enabled);
         Assert.assertEquals(1.0, settings.sampleRate, 0);
         Assert.assertEquals(40, settings.window);
         Assert.assertEquals(10, settings.after);
@@ -119,6 +124,7 @@ public class SessionReplayTests {
         Assert.assertTrue(settings.crashFatal);
         Assert.assertTrue(settings.crashNonfatal);
         Assert.assertFalse(settings.maskAllText);
+        Assert.assertTrue(settings.maskSensitiveText);
         Assert.assertNull(settings.study);
     }
 
@@ -126,7 +132,7 @@ public class SessionReplayTests {
     public void resolve_readsTheKeysOfTheServer() throws Exception {
         JSONObject server = new JSONObject("{\"rec\":false,\"rec_sr\":0.25,\"rec_w\":20,\"rec_a\":5,\"rec_md\":100,\"rec_mb\":1000,\"rec_pd\":3,\"rec_tcf\":false,\"rec_tcn\":0,"
             + "\"rec_te\":[\"purchase\"],\"rec_tv\":[\"Checkout\"],\"rec_mask\":\"strict\"}");
-        SessionReplaySettings settings = SessionReplaySettings.resolve(server, false, 0);
+        SessionReplaySettings settings = SessionReplaySettings.resolve(server, null, 0);
         Assert.assertFalse(settings.enabled);
         Assert.assertEquals(0.25, settings.sampleRate, 0);
         Assert.assertEquals(20, settings.window);
@@ -144,7 +150,7 @@ public class SessionReplayTests {
     @Test
     public void resolve_ignoresValuesOfTheWrongType() throws Exception {
         JSONObject server = new JSONObject("{\"rec_w\":\"many\",\"rec_te\":\"purchase\",\"rec_mask\":5,\"rec_st\":\"yes\"}");
-        SessionReplaySettings settings = SessionReplaySettings.resolve(server, false, 0);
+        SessionReplaySettings settings = SessionReplaySettings.resolve(server, null, 0);
         Assert.assertEquals(40, settings.window);
         Assert.assertEquals(0, settings.events.length());
         Assert.assertFalse(settings.maskAllText);
@@ -152,17 +158,11 @@ public class SessionReplayTests {
     }
 
     @Test
-    public void resolve_keepsTheDevelopersMaskingWhateverTheServerSays() throws Exception {
-        SessionReplaySettings settings = SessionReplaySettings.resolve(new JSONObject("{\"rec_mask\":\"standard\"}"), true, 0);
-        Assert.assertTrue(settings.maskAllText);
-    }
-
-    @Test
     public void resolve_keepsAStudyOnlyWhileItLasts() throws Exception {
         JSONObject server = new JSONObject("{\"rec_st\":{\"id\":\"s1\",\"until\":2000,\"md\":60,\"idle\":60}}");
-        Assert.assertNotNull(SessionReplaySettings.resolve(server, false, 1000).study);
-        Assert.assertNull(SessionReplaySettings.resolve(server, false, 2000).study);
-        Assert.assertNull(SessionReplaySettings.resolve(new JSONObject("{\"rec_st\":{\"until\":2000}}"), false, 1000).study);
+        Assert.assertNotNull(SessionReplaySettings.resolve(server, null, 1000).study);
+        Assert.assertNull(SessionReplaySettings.resolve(server, null, 2000).study);
+        Assert.assertNull(SessionReplaySettings.resolve(new JSONObject("{\"rec_st\":{\"until\":2000}}"), null, 1000).study);
     }
 
     // Matching
@@ -209,18 +209,39 @@ public class SessionReplayTests {
 
     // Retrying
 
+    /** Fails unless answers with each of the statuses mean the same */
+    private static void assertOutcome(@NonNull SessionReplayUploader.Outcome expected, @Nullable JSONObject reply, int... statuses) {
+        for (int status : statuses) {
+            Assert.assertEquals(status + " " + reply, expected, SessionReplayUploader.outcomeOf(status, reply));
+        }
+    }
+
+    /** Only a status that says it went well with a JSON object with "result" ends the wait of a chunk, and only 409 and 429 put off its recording */
     @Test
-    public void retryDelaySeconds_followsWhatTheServerAnswered() throws Exception {
-        Assert.assertEquals(0, SessionReplayUploader.retryDelaySeconds(200, null));
-        Assert.assertEquals(SessionReplayUploader.RETRY_NETWORK_ERROR_SECONDS, SessionReplayUploader.retryDelaySeconds(0, null));
-        Assert.assertEquals(SessionReplayUploader.RETRY_DEFAULT_SECONDS, SessionReplayUploader.retryDelaySeconds(503, null));
-        Assert.assertEquals(SessionReplayUploader.RETRY_DEFAULT_SECONDS, SessionReplayUploader.retryDelaySeconds(429, null));
-        Assert.assertEquals(120, SessionReplayUploader.retryDelaySeconds(409, new JSONObject("{\"retry_after\":120}")));
-        Assert.assertEquals(SessionReplayUploader.RETRY_MAX_SECONDS, SessionReplayUploader.retryDelaySeconds(503, new JSONObject("{\"retry_after\":999999}")));
-        // a refusal without a time to wait is final
-        Assert.assertEquals(-1, SessionReplayUploader.retryDelaySeconds(409, null));
-        Assert.assertEquals(-1, SessionReplayUploader.retryDelaySeconds(403, null));
-        Assert.assertEquals(-1, SessionReplayUploader.retryDelaySeconds(400, null));
+    public void outcomeOf_followsWhatTheServerAnswered() throws Exception {
+        JSONObject ofTheServer = new JSONObject("{\"result\":\"text\"}");
+        assertOutcome(SessionReplayUploader.Outcome.DELIVERED, ofTheServer, 200, 201);
+        for (JSONObject reply : new JSONObject[] { new JSONObject("{\"error\":\"text\"}"), null }) {
+            assertOutcome(SessionReplayUploader.Outcome.NO_ANSWER, reply, 0, 200, 204);
+        }
+        for (JSONObject reply : new JSONObject[] { ofTheServer, new JSONObject("{\"error\":\"text\"}"), null }) {
+            assertOutcome(SessionReplayUploader.Outcome.PUT_OFF, reply, 409, 429);
+            assertOutcome(SessionReplayUploader.Outcome.NO_ANSWER, reply, 302, 400, 401, 403, 404, 413, 500, 502, 503, 504);
+        }
+    }
+
+    /** A recording waits as long as the server asks for, a minute when it does not say, twice as long as the last time, and at most an hour */
+    @Test
+    public void putOffSeconds_isWhatTheServerAskedForOrTwiceTheLastOne() throws Exception {
+        JSONObject twoMinutes = new JSONObject("{\"result\":\"text\",\"retry_after\":120}");
+        Assert.assertEquals(120, SessionReplayUploader.putOffSeconds(twoMinutes, 0));
+        Assert.assertEquals(120, SessionReplayUploader.putOffSeconds(twoMinutes, 50));
+        Assert.assertEquals(240, SessionReplayUploader.putOffSeconds(twoMinutes, 120));
+        Assert.assertEquals(3600, SessionReplayUploader.putOffSeconds(twoMinutes, 1920));
+        Assert.assertEquals(3600, SessionReplayUploader.putOffSeconds(new JSONObject("{\"retry_after\":999999}"), 0));
+        for (JSONObject reply : new JSONObject[] { null, new JSONObject(), new JSONObject("{\"retry_after\":0}"), new JSONObject("{\"retry_after\":\"soon\"}") }) {
+            Assert.assertEquals(60, SessionReplayUploader.putOffSeconds(reply, 0));
+        }
     }
 
     // Reading the screen
@@ -590,8 +611,8 @@ public class SessionReplayTests {
         });
         final List<View> roots = Collections.singletonList((View) screen);
         Assert.assertFalse(callOnMain(() -> recorder.captureFrame(roots, true, 1000L)).isEmpty());
-        final int cardId = recorder.nodeIdForView(card);
-        final int titleId = recorder.nodeIdForView(card.getChildAt(0));
+        final int cardId = recorder.nodeIdForObject(card);
+        final int titleId = recorder.nodeIdForObject(card.getChildAt(0));
 
         // a view added over the others is drawn last, which a change says by itself
         callOnMain(() -> {
@@ -614,8 +635,8 @@ public class SessionReplayTests {
         Assert.assertEquals(0, under.get(1));
         Assert.assertTrue(((List<?>) under.get(5)).contains(cardId));
         List<Integer> ids = idsOf(under.get(4));
-        Assert.assertTrue(ids.contains(recorder.nodeIdForView(backdrop)));
-        Assert.assertTrue(ids.indexOf(recorder.nodeIdForView(backdrop)) < ids.indexOf(cardId));
+        Assert.assertTrue(ids.contains(recorder.nodeIdForObject(backdrop)));
+        Assert.assertTrue(ids.indexOf(recorder.nodeIdForObject(backdrop)) < ids.indexOf(cardId));
         Assert.assertTrue(ids.contains(titleId));
 
         // a view added under views it does not overlap changes nothing that is seen
@@ -662,18 +683,19 @@ public class SessionReplayTests {
         Assert.assertFalse(SessionReplayMarks.isSecretField(fields[2]));
     }
 
-    /** A masking level this version does not know masks every text, and a missing one changes nothing */
+    /** A masking level this version does not know masks every text, and a missing one or what is no level hides what is sensitive */
     @Test
     public void unknownMaskingLevel_masksEveryText() throws Exception {
-        for (String level : new String[] { "strict", "a level to come" }) {
-            Assert.assertTrue(level, SessionReplaySettings.resolve(new JSONObject().put("rec_mask", level), false, 1000L).maskAllText);
+        for (String level : new String[] { "strict", "a level to come", "", "none" }) {
+            Assert.assertEquals(level, SessionReplayHiddenScreens.TEXT, SessionReplaySettings.resolve(new JSONObject().put("rec_mask", level), null, 1000L).hidesEverywhere());
         }
-        for (String level : new String[] { "inputs", "none" }) {
-            Assert.assertFalse(level, SessionReplaySettings.resolve(new JSONObject().put("rec_mask", level), false, 1000L).maskAllText);
+        for (Object level : new Object[] { null, 5, true, JSONObject.NULL }) {
+            Assert.assertEquals(String.valueOf(level), SessionReplayHiddenScreens.SENSITIVE, SessionReplaySettings.resolve(new JSONObject().put("rec_mask", level), null, 1000L).hidesEverywhere());
         }
-        Assert.assertFalse(SessionReplaySettings.resolve(new JSONObject(), false, 1000L).maskAllText);
-        Assert.assertFalse(SessionReplaySettings.resolve(new JSONObject().put("rec_mask", JSONObject.NULL), false, 1000L).maskAllText);
-        Assert.assertTrue(SessionReplaySettings.resolve(new JSONObject().put("rec_mask", "inputs"), true, 1000L).maskAllText);
+        Assert.assertEquals("no settings", SessionReplayHiddenScreens.SENSITIVE, SessionReplaySettings.resolve(null, null, 1000L).hidesEverywhere());
+        Assert.assertEquals(SessionReplayHiddenScreens.NOTHING, SessionReplaySettings.resolve(new JSONObject().put("rec_mask", "inputs"), null, 1000L).hidesEverywhere());
+        Assert.assertEquals(SessionReplayHiddenScreens.SENSITIVE, SessionReplaySettings.resolve(new JSONObject().put("rec_mask", "sensitive"), null, 1000L).hidesEverywhere());
+        Assert.assertEquals(SessionReplayHiddenScreens.PART, SessionReplaySettings.resolve(new JSONObject().put("rec_mask", "partial"), null, 1000L).hidesEverywhere());
     }
 
     /** A field that says it takes a one-time code or a password is a secret, whatever its input type */
@@ -693,27 +715,6 @@ public class SessionReplayTests {
             field.setAutofillHints(hint);
             return field;
         });
-    }
-
-    @Test
-    public void isViewMasked_isTrueForAViewInsideAMarkedOne() throws Exception {
-        final FrameLayout outer = callOnMain(() -> new FrameLayout(context));
-        final TextView inner = callOnMain(() -> {
-            TextView view = new TextView(context);
-            outer.addView(view);
-            return view;
-        });
-        Assert.assertFalse(SessionReplayMarks.isViewMasked(inner));
-        callOnMain(() -> {
-            SessionReplayMarks.setMasked(outer, true);
-            return null;
-        });
-        Assert.assertTrue(SessionReplayMarks.isViewMasked(inner));
-        callOnMain(() -> {
-            SessionReplayMarks.setMasked(outer, false);
-            return null;
-        });
-        Assert.assertFalse(SessionReplayMarks.isViewMasked(inner));
     }
 
     // Sending
@@ -741,17 +742,17 @@ public class SessionReplayTests {
         FakeHost host = new FakeHost();
         host.deviceId = "device-now";
         SessionReplayUploader uploader = new SessionReplayUploader(new File(directory, "queue"), host, SessionReplayUploader.newExecutor(), 0);
-        uploader.addChunk(new byte[] { 1, 2, 3 }, "device-recorded", "rec1", "stream1", 4, true, 10L, 20L, "{\"kind\":\"study\"}");
+        uploader.addChunk(new byte[] { 1, 2, 3 }, FakeHost.given("device-recorded"), "rec1", "stream1", 4, true, 10L, 20L, "{\"kind\":\"study\"}");
 
         Assert.assertTrue(host.sent.await(5, TimeUnit.SECONDS));
-        synchronized (host.sentUrls) {
-            String url = host.sentUrls.get(0);
-            Assert.assertTrue(url, url.contains("device_id=device-recorded"));
-            Assert.assertTrue(url, url.contains("rid=rec1"));
-            Assert.assertTrue(url, url.contains("seq=4"));
-            Assert.assertTrue(url, url.contains("final=1"));
-            Assert.assertTrue(url, url.contains("/v2/session-replays/chunk"));
-            Assert.assertTrue(host.sentBodies.get(0).contains("{\"kind\":\"study\"}"));
+        synchronized (host.sentRequests) {
+            FakeHost.SentRequest request = host.sentRequests.get(0);
+            Assert.assertEquals("device-recorded", request.deviceId.id);
+            Assert.assertEquals("rec1", request.fields.get("rid"));
+            Assert.assertEquals("4", request.fields.get("seq"));
+            Assert.assertEquals("1", request.fields.get("final"));
+            Assert.assertEquals("/i/session-replays/chunk", request.endpoint);
+            Assert.assertEquals("{\"kind\":\"study\"}", request.fields.get("meta"));
         }
         awaitIdle(uploader);
         Assert.assertEquals(0, srjobCount(directory));
@@ -766,8 +767,8 @@ public class SessionReplayTests {
         uploader.addChunk(new byte[] { 1 }, null, "rec1", "stream1", 0, false, 10L, 20L, "{}");
 
         Assert.assertTrue(host.sent.await(5, TimeUnit.SECONDS));
-        synchronized (host.sentUrls) {
-            Assert.assertTrue(host.sentUrls.get(0), host.sentUrls.get(0).contains("device_id=device-now"));
+        synchronized (host.sentRequests) {
+            Assert.assertEquals("device-now", host.sentRequests.get(0).deviceId.id);
         }
         uploader.stop(true);
     }
@@ -778,7 +779,7 @@ public class SessionReplayTests {
         FakeHost host = new FakeHost();
         host.networking = false;
         SessionReplayUploader uploader = new SessionReplayUploader(new File(directory, "queue"), host, SessionReplayUploader.newExecutor(), 200);
-        uploader.addChunk(new byte[] { 1 }, "device-1", "rec1", "stream1", 0, true, 10L, 20L, "{}");
+        uploader.addChunk(new byte[] { 1 }, FakeHost.given("device-1"), "rec1", "stream1", 0, true, 10L, 20L, "{}");
 
         Assert.assertFalse(host.sent.await(1, TimeUnit.SECONDS));
         Assert.assertEquals(1, srjobCount(directory));
@@ -795,7 +796,7 @@ public class SessionReplayTests {
         FakeHost offline = new FakeHost();
         offline.networking = false;
         SessionReplayUploader first = new SessionReplayUploader(new File(directory, "queue"), offline, SessionReplayUploader.newExecutor(), 0);
-        first.addChunk(new byte[] { 9, 9 }, "device-1", "rec1", "stream1", 0, true, 10L, 20L, "{}");
+        first.addChunk(new byte[] { 9, 9 }, FakeHost.given("device-1"), "rec1", "stream1", 0, true, 10L, 20L, "{}");
         awaitIdle(first);
         Assert.assertEquals(1, srjobCount(directory));
         // the app closes: the chunk stays on disk for the next start
@@ -806,8 +807,8 @@ public class SessionReplayTests {
         FakeHost online = new FakeHost();
         SessionReplayUploader second = new SessionReplayUploader(new File(directory, "queue"), online, SessionReplayUploader.newExecutor(), 0);
         Assert.assertTrue(online.sent.await(5, TimeUnit.SECONDS));
-        synchronized (online.sentUrls) {
-            Assert.assertTrue(online.sentUrls.get(0), online.sentUrls.get(0).contains("device_id=device-1"));
+        synchronized (online.sentRequests) {
+            Assert.assertEquals("device-1", online.sentRequests.get(0).deviceId.id);
         }
         awaitIdle(second);
         Assert.assertEquals(0, srjobCount(directory));
@@ -819,8 +820,8 @@ public class SessionReplayTests {
         FakeHost offline = new FakeHost();
         offline.networking = false;
         SessionReplayUploader uploader = new SessionReplayUploader(new File(directory, "queue"), offline, SessionReplayUploader.newExecutor(), 0);
-        uploader.addChunk(new byte[] { 1 }, "device-1", "rec1", "stream1", 0, false, 10L, 20L, "{}");
-        uploader.addChunk(new byte[] { 2 }, "device-1", "rec1", "stream1", 1, true, 20L, 30L, "{}");
+        uploader.addChunk(new byte[] { 1 }, FakeHost.given("device-1"), "rec1", "stream1", 0, false, 10L, 20L, "{}");
+        uploader.addChunk(new byte[] { 2 }, FakeHost.given("device-1"), "rec1", "stream1", 1, true, 20L, 30L, "{}");
         awaitIdle(uploader);
         Assert.assertEquals(2, srjobCount(directory));
 
@@ -829,72 +830,42 @@ public class SessionReplayTests {
         Assert.assertEquals(0, srjobCount(directory));
 
         // a chunk that comes after the stop is not taken
-        uploader.addChunk(new byte[] { 3 }, "device-1", "rec1", "stream1", 2, true, 30L, 40L, "{}");
+        uploader.addChunk(new byte[] { 3 }, FakeHost.given("device-1"), "rec1", "stream1", 2, true, 30L, 40L, "{}");
         awaitIdle(uploader);
         Assert.assertEquals(0, srjobCount(directory));
     }
 
+    /** A halt deletes the waiting chunks at once, also while the server still has to answer to one, so that the next start sends none of them */
     @Test
-    public void uploader_removeAllCancelsTheChunkBeingSentAndDeletesTheWaitingOnes() throws Exception {
-        FakeHost host = new FakeHost();
-        host.hold = new CountDownLatch(1);
-        SessionReplayUploader uploader = new SessionReplayUploader(new File(directory, "queue"), host, SessionReplayUploader.newExecutor(), 0);
-        uploader.addChunk(new byte[] { 1 }, "device-1", "rec1", "stream1", 0, false, 10L, 20L, "{}");
-        uploader.addChunk(new byte[] { 2 }, "device-1", "rec1", "stream1", 1, true, 20L, 30L, "{}");
-        Assert.assertTrue(host.started.await(5, TimeUnit.SECONDS));
-
-        // the first chunk is on its way when the consent is withdrawn
-        uploader.removeAll();
-        awaitIdle(uploader);
-        Assert.assertTrue(host.cancelled);
-        Assert.assertEquals(0, srjobCount(directory));
-        synchronized (host.sentUrls) {
-            Assert.assertEquals(0, host.sentUrls.size());
-        }
-
-        // chunks that come later are sent
-        host.hold = null;
-        host.cancelled = false;
-        uploader.addChunk(new byte[] { 3 }, "device-1", "rec2", "stream1", 0, true, 30L, 40L, "{}");
-        Assert.assertTrue(host.sent.await(5, TimeUnit.SECONDS));
-        synchronized (host.sentUrls) {
-            Assert.assertTrue(host.sentUrls.get(0), host.sentUrls.get(0).contains("rid=rec2"));
-        }
-        uploader.stop(true);
-    }
-
-    @Test
-    public void uploader_dropsTheWaitingChunksOfARecordingTheServerRefused() throws Exception {
-        // two chunks of one recording wait on disk from an earlier run
-        FakeHost offline = new FakeHost();
+    public void halt_deletesTheWaitingChunksWhileOneIsBeingSent() throws Exception {
+        FakeHost offline = new FakeHost(directory);
         offline.networking = false;
-        SessionReplayUploader first = new SessionReplayUploader(new File(directory, "queue"), offline, SessionReplayUploader.newExecutor(), 0);
-        first.addChunk(new byte[] { 1 }, "device-1", "rec1", "stream1", 0, false, 10L, 20L, "{}");
-        first.addChunk(new byte[] { 2 }, "device-1", "rec1", "stream1", 1, true, 20L, 30L, "{}");
-        awaitIdle(first);
-        first.stop(false);
-        awaitIdle(first);
+        SessionReplayUploader earlier = new SessionReplayUploader(new File(directory, "queue"), offline, SessionReplayUploader.newExecutor(), 0);
+        earlier.addChunk(new byte[] { 1 }, FakeHost.given("device-1"), "rec1", "stream1", 0, false, 10L, 20L, "{}");
+        earlier.addChunk(new byte[] { 2 }, FakeHost.given("device-1"), "rec1", "stream1", 1, true, 20L, 30L, "{}");
+        awaitIdle(earlier);
+        earlier.stop(false);
         Assert.assertEquals(2, srjobCount(directory));
 
-        // the server refuses the first one, so the second is not sent
-        FakeHost host = new FakeHost();
-        host.status = 403;
-        SessionReplayUploader uploader = new SessionReplayUploader(new File(directory, "queue"), host, SessionReplayUploader.newExecutor(), 0);
-        Assert.assertTrue(host.sent.await(5, TimeUnit.SECONDS));
-        awaitIdle(uploader);
-        awaitIdle(uploader);
+        FakeHost host = new FakeHost(directory);
+        host.hold = new CountDownLatch(1);
+        SessionReplayController controller = new SessionReplayController(context, host, new FakeScreens(), directory, null);
+        Assert.assertTrue(host.started.await(SessionReplayUploader.RETRY_NOT_READY_SECONDS + 5, TimeUnit.SECONDS));
+        shutdownOnMain(controller, true);
+        Assert.assertEquals("the first one still waits for its answer", 0, host.sentCount());
         Assert.assertEquals(0, srjobCount(directory));
-        synchronized (host.sentUrls) {
-            Assert.assertEquals(1, host.sentUrls.size());
-        }
-        uploader.stop(true);
+
+        host.hold.countDown();
+        Thread.sleep(300);
+        Assert.assertEquals("only the one that was on its way arrives", 1, host.attemptCount());
+        Assert.assertEquals(0, srjobCount(directory));
     }
 
     // The recording ID
 
     @Test
     public void sendRecording_offTheMainThreadHandsOverTheIdAtOnceAndRecordsUnderIt() throws Exception {
-        final SessionReplayController controller = new SessionReplayController(context, new FakeHost(), new FakeScreens(), directory, false);
+        final SessionReplayController controller = new SessionReplayController(context, new FakeHost(), new FakeScreens(), directory, null);
         try {
             Assert.assertNull(controller.sendRecording("reason"));
 
@@ -941,10 +912,10 @@ public class SessionReplayTests {
             Thread.sleep(600);
             Assert.assertNotNull(harness.onMain(() -> started.sendRecording("test")));
 
-            // the core tells the library about a new device ID while the recording still goes on
+            // the user goes on with another device ID while the recording still goes on
             host.deviceId = "device-after";
             harness.onMain(() -> {
-                started.ensureCapture();
+                started.onDeviceIdChanged(false);
                 return null;
             });
             long deadline = System.currentTimeMillis() + SessionReplayUploader.RETRY_NOT_READY_SECONDS * 1000 + 10_000;
@@ -954,10 +925,9 @@ public class SessionReplayTests {
             }
 
             Map<Integer, String> deviceBySequence = new HashMap<>();
-            synchronized (host.sentUrls) {
-                for (String url : host.sentUrls) {
-                    android.net.Uri uri = android.net.Uri.parse(url);
-                    deviceBySequence.put(Integer.parseInt(uri.getQueryParameter("seq")), uri.getQueryParameter("device_id"));
+            synchronized (host.sentRequests) {
+                for (FakeHost.SentRequest request : host.sentRequests) {
+                    deviceBySequence.put(Integer.parseInt(request.fields.get("seq")), request.deviceId.id);
                 }
             }
             int last = deviceBySequence.size() - 1;
@@ -975,11 +945,214 @@ public class SessionReplayTests {
         }
     }
 
+    /** The device IDs the chunks of a recording wait to be sent under, or none before its last one is stored */
+    @NonNull private static Set<String> waitingUnder(@NonNull FakeHost host, @Nullable String recording) {
+        Set<String> deviceIds = new TreeSet<>();
+        boolean isWhole = false;
+        File[] files = new File(host.directory, "queue").listFiles((folder, name) -> name.endsWith(".srjob"));
+        for (File file : files != null ? files : new File[0]) {
+            JSONObject header = SessionReplayChunkFiles.readHeader(file);
+            if (header != null && header.optString("rid").equals(recording)) {
+                deviceIds.add(header.optString("device_id"));
+                isWhole |= header.optBoolean("final");
+            }
+        }
+        return isWhole ? deviceIds : Collections.<String>emptySet();
+    }
+
+    /**
+     * A merge is over once its first device ID is in use again, also after the offline mode: what is recorded then is sent
+     * under it, and what was recorded before the merge still under the second one
+     */
+    @Test
+    public void merge_isOverOnceItsDeviceIdIsInUseAgain() throws Exception {
+        final ReplayHarness harness = new ReplayHarness();
+        try {
+            for (boolean isOfflineBetween : new boolean[] { false, true }) {
+                final FakeHost host = new FakeHost();
+                host.deviceId = "guest";
+                host.networking = false;
+                host.settings = new JSONObject().put("rec", true).put("rec_sr", 1).put("rec_a", 60);
+                final SessionReplayController controller = harness.start(host);
+                String before = harness.onMain(() -> controller.sendRecording("test"));
+                String after = harness.onMain(() -> {
+                    host.deviceId = "jane";
+                    controller.onDeviceIdMerged("guest", FakeHost.given("jane"));
+                    controller.onDeviceIdChanged(false);
+                    if (isOfflineBetween) {
+                        host.deviceId = null;
+                        controller.onDeviceIdChanged(true);
+                    }
+                    host.deviceId = "guest";
+                    controller.onDeviceIdChanged(true);
+                    String recording = controller.sendRecording("test");
+                    controller.stop();
+                    return recording;
+                });
+                ReplayHarness.waitUntil("both recordings wait", () -> !waitingUnder(host, before).isEmpty() && !waitingUnder(host, after).isEmpty());
+                Assert.assertEquals("offline between: " + isOfflineBetween, Collections.singleton("jane"), waitingUnder(host, before));
+                Assert.assertEquals("offline between: " + isOfflineBetween, Collections.singleton("guest"), waitingUnder(host, after));
+                shutdownOnMain(controller, true);
+                TestFiles.deleteRecursively(host.directory);
+            }
+        } finally {
+            harness.finish();
+        }
+    }
+
+    /**
+     * When another user goes on, the open recording ends and is sent as the user before and in their stream, nothing of it
+     * is kept for the next one, and that one has a stream of their own
+     */
+    @Test
+    public void anotherUser_endsTheOpenRecordingOfTheUserBefore() throws Exception {
+        final AtomicReference<String> streamBefore = new AtomicReference<>();
+        final FakeHost sentThrough = endsTheOpenRecordingAndSendsIt((host, controller) -> {
+            streamBefore.set(host.currentStream());
+            host.deviceId = "user-after";
+            controller.onDeviceIdChanged(true);
+            Assert.assertNotNull(host.currentStream());
+            Assert.assertNotEquals(streamBefore.get(), host.currentStream());
+        }, true);
+        synchronized (sentThrough.sentRequests) {
+            for (FakeHost.SentRequest request : sentThrough.sentRequests) {
+                Assert.assertEquals(streamBefore.get(), request.fields.get("stream"));
+            }
+        }
+    }
+
+    /** A study that waits for a touch, as the user before was idle, records the next user at once */
+    @Test
+    public void anotherUser_isRecordedAtOnceForAStudyThatEndedIdle() throws Exception {
+        final ReplayHarness harness = new ReplayHarness();
+        final FakeHost host = new FakeHost();
+        host.settings = ReplayHarness.studySettings().put("rec", false);
+        SessionReplayController controller = null;
+        try {
+            final SessionReplayController started = harness.start(host);
+            controller = started;
+            ReplayHarness.waitUntil("capture", () -> harness.onMain(started::isCapturing));
+            setField(started, "lastActivity", 0L);
+            long deadline = System.currentTimeMillis() + SessionReplayController.KEYFRAME_INTERVAL_MS + 5000;
+            while (harness.onMain(started::isCapturing)) {
+                Assert.assertTrue("the study goes on", System.currentTimeMillis() < deadline);
+                Thread.sleep(100);
+            }
+
+            harness.onMain(() -> {
+                started.onDeviceIdChanged(false);
+                return null;
+            });
+            Assert.assertFalse("the same user still waits for a touch", harness.onMain(started::isCapturing));
+
+            host.deviceId = "user-after";
+            harness.onMain(() -> {
+                started.onDeviceIdChanged(true);
+                return null;
+            });
+            Assert.assertTrue(harness.onMain(started::isCapturing));
+        } finally {
+            if (controller != null) {
+                controller.shutdown(true);
+            }
+            harness.finish();
+            TestFiles.deleteRecursively(host.directory);
+        }
+    }
+
+    /** Without the consent nothing more is recorded, and what was recorded with it is still sent */
+    @Test
+    public void removedConsent_endsTheOpenRecordingAndStillSendsIt() throws Exception {
+        endsTheOpenRecordingAndSendsIt((host, controller) -> {
+            host.consent = false;
+            controller.onConsentChanged(false);
+        }, false);
+    }
+
+    /** A waiting chunk in which less is hidden than the settings ask for now is dropped, also in a run without the consent */
+    @Test
+    public void waitingChunkThatHidesLess_isDroppedWithoutTheConsentToo() throws Exception {
+        final FakeHost host = new FakeHost();
+        host.consent = false;
+        host.networking = false;
+        host.settings = new JSONObject().put("rec", true).put("rec_mask", "strict");
+        JSONObject owner = new JSONObject().put("app_key", host.appKey).put("privacy", SessionReplaySettings.resolve(new JSONObject().put("rec_mask", "inputs"), null, 0).privacy());
+        SessionReplayUploader earlier = new SessionReplayUploader(new File(host.directory, "queue"), host, SessionReplayUploader.newExecutor(), 0);
+        earlier.addChunk(new byte[] { 1 }, FakeHost.given("device-1"), "rec1", "stream1", 0, true, 10L, 20L, "{}", owner);
+        earlier.stop(false);
+        awaitIdle(earlier);
+        Assert.assertEquals(1, srjobCount(host.directory));
+
+        final SessionReplayController controller = new SessionReplayController(context, host, new FakeScreens(), host.directory, null);
+        try {
+            controller.ensureCapture();
+            ReplayHarness.waitUntil("the chunk is dropped", () -> srjobCount(host.directory) == 0);
+        } finally {
+            shutdownOnMain(controller, true);
+            TestFiles.deleteRecursively(host.directory);
+        }
+    }
+
+    /** What ends the recordings in progress */
+    private interface Ending {
+        void of(@NonNull FakeHost host, @NonNull SessionReplayController controller);
+    }
+
+    /**
+     * Records a user, ends the recording in progress and waits until it is sent whole, as this user.
+     *
+     * @param ending what ends the recording
+     * @param goesOn whether the screen is still read then
+     * @return the host it was sent through
+     */
+    @NonNull private FakeHost endsTheOpenRecordingAndSendsIt(@NonNull Ending ending, boolean goesOn) throws Exception {
+        final ReplayHarness harness = new ReplayHarness();
+        final FakeHost host = new FakeHost();
+        host.deviceId = "user-before";
+        host.settings = new JSONObject().put("rec", true).put("rec_sr", 1).put("rec_a", 60);
+        SessionReplayController controller = null;
+        try {
+            final SessionReplayController started = harness.start(host);
+            controller = started;
+            ReplayHarness.waitUntil("capture", () -> harness.onMain(started::isCapturing));
+            Thread.sleep(600);
+            String recording = harness.onMain(() -> started.sendRecording("test"));
+            Assert.assertNotNull(recording);
+
+            harness.onMain(() -> {
+                ending.of(host, started);
+                return null;
+            });
+            SessionReplayKeptChunks kept = (SessionReplayKeptChunks) getField(started, "keptChunks");
+            Assert.assertEquals("the recording is closed", 0, (int) harness.onMain(kept::openCount));
+            Assert.assertEquals("nothing else is kept of the user", 0, (int) harness.onMain(kept::keptCount));
+            Assert.assertEquals(goesOn, harness.onMain(started::isCapturing));
+
+            long deadline = System.currentTimeMillis() + SessionReplayUploader.RETRY_NOT_READY_SECONDS * 1000 + 10_000;
+            while (!hasSentTheFinalChunk(host)) {
+                Assert.assertTrue("the final chunk is not sent", System.currentTimeMillis() < deadline);
+                Thread.sleep(100);
+            }
+            synchronized (host.sentRequests) {
+                for (FakeHost.SentRequest request : host.sentRequests) {
+                    Assert.assertEquals("user-before " + recording, request.deviceId.id + " " + request.fields.get("rid"));
+                }
+            }
+            return host;
+        } finally {
+            if (controller != null) {
+                controller.shutdown(true);
+            }
+            harness.finish();
+            TestFiles.deleteRecursively(host.directory);
+        }
+    }
+
     /** Whether a chunk that ends its recording was sent */
     private static boolean hasSentTheFinalChunk(@NonNull FakeHost host) {
-        synchronized (host.sentUrls) {
-            for (String url : host.sentUrls) {
-                if (url.contains("&final=1")) {
+        synchronized (host.sentRequests) {
+            for (FakeHost.SentRequest request : host.sentRequests) {
+                if ("1".equals(request.fields.get("final"))) {
                     return true;
                 }
             }
@@ -1021,8 +1194,8 @@ public class SessionReplayTests {
             }));
             controller = harness.start(host);
             Assert.assertTrue(host.sent.await(SessionReplayUploader.RETRY_NOT_READY_SECONDS * 1000 + SessionReplayController.KEYFRAME_INTERVAL_MS + 7000, TimeUnit.MILLISECONDS));
-            synchronized (host.sentUrls) {
-                return android.net.Uri.parse(host.sentUrls.get(0)).getQueryParameter("final");
+            synchronized (host.sentRequests) {
+                return host.sentRequests.get(0).fields.get("final");
             }
         } finally {
             if (controller != null) {
@@ -1083,7 +1256,7 @@ public class SessionReplayTests {
     public void strictMaskingFromTheServer_dropsTheFramesReadBefore() throws Exception {
         final ReplayHarness harness = new ReplayHarness();
         final FakeHost host = new FakeHost();
-        host.settings = new JSONObject().put("rec", true).put("rec_sr", 1).put("rec_a", 60);
+        host.settings = new JSONObject().put("rec", true).put("rec_sr", 1).put("rec_a", 60).put("rec_mask", "inputs");
         SessionReplayController controller = null;
         try {
             harness.show(harness.onMain(() -> {
@@ -1278,7 +1451,7 @@ public class SessionReplayTests {
      * are there, and its pack thread has read what the last start stored.
      */
     @NonNull private SessionReplayController capturingController(long maxPerDay) throws Exception {
-        SessionReplayController controller = new SessionReplayController(context, new FakeHost(), new FakeScreens(), directory, false);
+        SessionReplayController controller = new SessionReplayController(context, new FakeHost(), new FakeScreens(), directory, null);
         ((java.util.concurrent.atomic.AtomicBoolean) getField(controller, "capturing")).set(true);
         ((java.util.concurrent.atomic.AtomicBoolean) getField(controller, "bufferWanted")).set(true);
         setField(((java.util.concurrent.atomic.AtomicReference<?>) getField(controller, "currentSettings")).get(), "maxPerDay", maxPerDay);

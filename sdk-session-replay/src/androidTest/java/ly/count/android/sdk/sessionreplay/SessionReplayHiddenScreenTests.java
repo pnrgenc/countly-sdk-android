@@ -170,7 +170,7 @@ public class SessionReplayHiddenScreenTests {
         Assert.assertEquals(SessionReplayHiddenScreens.NOTHING, screens.follow(rules, Collections.singletonList("Home"), 2100));
     }
 
-    /** A hidden screen is one box, also when it was drawn before the app named it, and touches on it are not recorded */
+    /** A hidden screen is one box, also when it was drawn before the app named it, and no rage click is asked for on it */
     @Test
     public void aScreenThatIsNotRecorded_leavesNothingOfWhatItShows() throws Exception {
         show("Welcome home");
@@ -184,10 +184,10 @@ public class SessionReplayHiddenScreenTests {
         harness.tap(card);
         Thread.sleep(600);
         String recorded = recorded();
-        Assert.assertFalse(recorded, recorded.contains("4242"));
+        Assert.assertFalse(recorded, recorded.contains("Card 4242"));
         Assert.assertTrue("what came before stays", recorded.contains("Welcome home"));
         Assert.assertTrue("a box in its place", recorded.contains(", null, " + SessionReplayRecorder.FLAG_HIDDEN_SCREEN + "]"));
-        Assert.assertTrue(host.eventsWithKey("[CLY]_action").isEmpty());
+        Assert.assertEquals(Arrays.asList(false, false), harness.activity.tapsAskedFor);
 
         show("Back home");
         name("Home");
@@ -195,7 +195,7 @@ public class SessionReplayHiddenScreenTests {
         Assert.assertTrue(recorded().contains("Back home"));
     }
 
-    /** On a screen whose texts are hidden the layout stays, and a tap says no label */
+    /** On a screen whose texts are hidden the layout stays, and rage clicks are asked for */
     @Test
     public void aScreenWithHiddenTexts_keepsItsLayout() throws Exception {
         harness.viewName = "AccountOrders";
@@ -203,11 +203,91 @@ public class SessionReplayHiddenScreenTests {
         controller = harness.start(host);
         Thread.sleep(600);
         harness.tap(order);
-        ReplayHarness.waitUntil("the tap", () -> !host.eventsWithKey("[CLY]_action").isEmpty());
-        Assert.assertNull(host.eventsWithKey("[CLY]_action").get(0).segmentation.get("txt"));
+        Assert.assertEquals(Arrays.asList(true, true), harness.activity.tapsAskedFor);
         String recorded = recorded();
-        Assert.assertFalse(recorded.contains("12500"));
+        Assert.assertFalse(recorded.contains("Order 12500"));
         Assert.assertTrue(recorded.contains("***** *****"));
+    }
+
+    /** While no masking level is named texts show, but for what is sensitive in them */
+    @Test
+    public void withoutAMaskingLevel_onlyWhatIsSensitiveIsHidden() throws Exception {
+        host.settings = ReplayHarness.studySettings();
+        host.settings.remove("rec_mask");
+        show("Order 12500 for jane@example.com");
+        controller = harness.start(host);
+        Thread.sleep(600);
+        String recorded = recorded();
+        Assert.assertTrue(recorded, recorded.contains("Order 12500 for [email]"));
+        Assert.assertFalse(recorded, recorded.contains("jane"));
+    }
+
+    /** At the level that hides every text, that of a view the app shows is not hidden */
+    @Test
+    public void atTheStrictLevel_everyTextIsHidden_butWhatTheAppShows() throws Exception {
+        host.settings = ReplayHarness.studySettings().put("rec_mask", "strict");
+        Button button = show("Order 12500");
+        controller = harness.start(host);
+        Thread.sleep(600);
+        String recorded = recorded();
+        Assert.assertFalse(recorded, recorded.contains("Order 12500"));
+        Assert.assertTrue(recorded, recorded.contains("***** *****"));
+
+        harness.onMain(() -> {
+            CountlySessionReplay.sharedInstance().showView(button);
+            return null;
+        });
+        Thread.sleep(600);
+        Assert.assertTrue(recorded().contains("Order 12500"));
+    }
+
+    /** What a recording made with settings of the server tells of what it hides */
+    @NonNull private static String toldHiding(@NonNull JSONObject settings) throws Exception {
+        JSONObject told = SessionReplaySettings.resolve(settings, null, 1).told(0).getJSONObject("values");
+        return told.get("rec_mask") + " " + told.get("rec_part") + " " + told.get("rec_scr");
+    }
+
+    /** What is hidden is told in the words of the server, also for a level this version does not know */
+    @Test
+    public void whatIsHidden_isToldInTheWordsOfTheServer() throws Exception {
+        for (String level : new String[] { "inputs", "sensitive", "strict", "a level to come" }) {
+            Assert.assertEquals((level.contains(" ") ? "strict" : level) + " start []", toldHiding(new JSONObject().put("rec_mask", level)));
+        }
+        JSONObject partial = new JSONObject().put("rec_mask", "partial").put("rec_part", "end").put("rec_scr", new JSONArray(RULES));
+        JSONArray rules = new JSONArray("[{\"v\":\"Account*\",\"m\":\"text\"},{\"v\":\"AccountCard\",\"m\":\"all\"},{\"v\":\"Pin\",\"m\":\"all\"}]");
+        Assert.assertEquals("partial end " + rules, toldHiding(partial));
+    }
+
+    /** The masking levels the open recordings tell the server, each with the seconds before a trigger: the triggered one, then the one of the study */
+    @NonNull private List<String> toldLevels() throws Exception {
+        return harness.onMain(() -> {
+            SessionReplayRecording triggered = ((SessionReplayKeptChunks) field(controller, "keptChunks")).openRecordings().get(0);
+            SessionReplayRecording study = field(controller, "studyRecording");
+            List<String> levels = new ArrayList<>();
+            for (SessionReplayRecording recording : Arrays.asList(triggered, study)) {
+                JSONObject told = recording.settings.getJSONObject("values");
+                levels.add(told.get("rec_mask") + " " + told.get("rec_w"));
+            }
+            return levels;
+        });
+    }
+
+    /** A recording tells the settings it started with, and those that hide more once they do, as what it held until then is dropped */
+    @Test
+    public void aRecording_tellsWhatItHides() throws Exception {
+        host.settings = ReplayHarness.studySettings();
+        show("Order 12500");
+        controller = harness.start(host);
+        Assert.assertNotNull(harness.onMain(() -> controller.sendRecording("reason")));
+        Assert.assertEquals(Arrays.asList("inputs 40", "inputs 40"), toldLevels());
+
+        String[][] steps = { { "inputs", "20", "inputs 40" }, { "sensitive", "30", "sensitive 30" }, { "inputs", "20", "sensitive 30" } };
+        for (String[] step : steps) {
+            host.settings = ReplayHarness.studySettings().put("rec_mask", step[0]).put("rec_w", Integer.parseInt(step[1]));
+            controller.ensureCapture();
+            harness.instrumentation.waitForIdleSync();
+            Assert.assertEquals("the settings are " + step[0] + " and " + step[1], Arrays.asList(step[2], step[2]), toldLevels());
+        }
     }
 
     /** Rules that arrive while recording drop what was read without them */
@@ -218,10 +298,10 @@ public class SessionReplayHiddenScreenTests {
         show("Order 12500");
         controller = harness.start(host);
         Thread.sleep(600);
-        Assert.assertTrue(recorded().contains("12500"));
+        Assert.assertTrue(recorded().contains("Order 12500"));
         host.settings = ReplayHarness.studySettings().put("rec_scr", new JSONArray(RULES));
         controller.ensureCapture();
         harness.instrumentation.waitForIdleSync();
-        Assert.assertFalse(recorded().contains("12500"));
+        Assert.assertFalse(recorded().contains("Order 12500"));
     }
 }

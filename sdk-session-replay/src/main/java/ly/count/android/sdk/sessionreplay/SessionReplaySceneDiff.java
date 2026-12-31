@@ -20,19 +20,58 @@ final class SessionReplaySceneDiff {
     /** The nodes in the order a player draws them in: as the last whole scene had them, with nodes sent since drawn last */
     private List<Integer> shownOrder;
 
-    /**
-     * Whether a node was in the scene sent last.
-     *
-     * @param id the ID of the node
-     * @return true when the player has it
-     */
-    boolean wasSent(int id) {
-        return lastScene != null && lastScene.containsKey(id);
-    }
-
     /** The scene sent last, by the IDs of its nodes, or an empty one */
     @NonNull Map<Integer, List<Object>> sentScene() {
         return lastScene != null ? lastScene : Collections.<Integer, List<Object>>emptyMap();
+    }
+
+    /**
+     * The texts of some nodes and of what is in them.
+     *
+     * @param ids nodes of the scene sent last, to which those in them are added
+     * @return the texts in the order they are drawn, joined by a space
+     */
+    @NonNull String textsOf(@NonNull Set<Integer> ids) {
+        if (ids.isEmpty()) {
+            return "";
+        }
+        StringBuilder texts = new StringBuilder();
+        for (Integer id : lastOrder) {
+            List<Object> node = lastScene.get(id);
+            if (ids.contains((Integer) node.get(SessionReplayRecorder.NODE_PARENT))) {
+                ids.add(id);
+            }
+            Object text = ids.contains(id) ? node.get(SessionReplayRecorder.NODE_TEXT) : null;
+            if (text != null) {
+                texts.append(texts.length() > 0 ? " " : "").append(text);
+            }
+        }
+        return texts.toString();
+    }
+
+    /**
+     * The text at a place of the screen.
+     *
+     * @param x where across the screen, in dp
+     * @param y where down the screen, in dp
+     * @return the text of the topmost node there in the scene sent last, or an empty one when that has none
+     */
+    @NonNull String textAt(int x, int y) {
+        Object text = null;
+        // where the place is within each node that is there
+        Map<Integer, int[]> places = new HashMap<>(Collections.singletonMap(0, new int[] { x, y }));
+        for (Integer id : lastOrder) {
+            List<Object> node = lastScene.get(id);
+            int[] place = places.get((Integer) node.get(SessionReplayRecorder.NODE_PARENT));
+            int left = place != null ? place[0] - (Integer) node.get(3) : -1;
+            int top = place != null ? place[1] - (Integer) node.get(4) : -1;
+            if (left >= 0 && top >= 0 && left < (Integer) node.get(5) && top < (Integer) node.get(6)) {
+                text = node.get(SessionReplayRecorder.NODE_TEXT);
+                SessionReplayRecorder.ScrollOffset scrolled = node.size() > 10 ? (SessionReplayRecorder.ScrollOffset) node.get(10) : new SessionReplayRecorder.ScrollOffset(0, 0);
+                places.put(id, new int[] { left + scrolled.x, top + scrolled.y });
+            }
+        }
+        return text != null ? (String) text : "";
     }
 
     /**

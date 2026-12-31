@@ -6,7 +6,6 @@ import android.graphics.RectF;
 import android.os.SystemClock;
 import android.view.View;
 import android.view.ViewGroup;
-import android.view.ViewParent;
 import android.view.ViewTreeObserver;
 import android.widget.CompoundButton;
 import android.widget.EditText;
@@ -254,18 +253,9 @@ final class SessionReplayRecorder {
         return taken;
     }
 
-    /** The node a view was last recorded as, or the node of the nearest view above it that was recorded, or 0 */
-    int nodeIdForView(@Nullable View view) {
-        View current = view;
-        while (current != null) {
-            Integer id = ids.get(current);
-            if (id != null && sceneDiff.wasSent(id)) {
-                return id;
-            }
-            ViewParent parent = current.getParent();
-            current = parent instanceof View ? (View) parent : null;
-        }
-        return 0;
+    /** The words on a view tapped at a place of the screen, in dp, as the recording shows them, or null when it shows none */
+    @Nullable String wordsOn(@NonNull View view, int x, int y) {
+        return SessionReplayWords.on(view, x, y, ids, sceneDiff);
     }
 
     /** The node ID of a view or other object, the same one every frame */

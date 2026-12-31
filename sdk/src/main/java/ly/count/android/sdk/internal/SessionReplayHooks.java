@@ -1,6 +1,9 @@
 package ly.count.android.sdk.internal;
 
 import android.app.Activity;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.Window;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.annotation.RestrictTo;
@@ -42,7 +45,40 @@ public interface SessionReplayHooks {
     void onActivityDestroyed(@NonNull Activity activity);
 
     /**
-     * The "session_replay" consent was given or withdrawn.
+     * The window of an activity got a touch, which the app gets after this call. Called on the main thread.
+     *
+     * @param event the touch, which is not to be changed or kept
+     * @param window the window
+     * @return true when the SDK should find the tap this touch can be, for {@link #onTap(View, Map, long)}, and the rage
+     * clicks, for {@link #onRageClick(Map, long, boolean)}
+     */
+    boolean onTouch(@NonNull MotionEvent event, @NonNull Window window);
+
+    /**
+     * The user tapped a view, with a touch {@link #onTouch(MotionEvent, Window)} asked for from its start to its end, while
+     * the "clicks" consent is given. The app gets the tap after this call. Called on the main thread.
+     *
+     * @param element the view that was meant: the one that reacts to the tap, or the topmost one when none does
+     * @param segmentation the tap as a click event tells it: "type", "x", "y", "width", "height", "view" and "sel". It is the
+     * library's from now on
+     * @param timestampMs when it happened, in milliseconds since the epoch
+     * @return the words the recording shows on the view, which a rage click that starts with this tap gets, or null for none
+     */
+    @Nullable String onTap(@NonNull View element, @NonNull Map<String, Object> segmentation, long timestampMs);
+
+    /**
+     * Fast taps on one spot became a rage click, the last of them the one {@link #onTap(View, Map, long)} just told of. One
+     * the app turned on is recorded by the SDK, any other is left to the library. Called on the main thread.
+     *
+     * @param segmentation the rage click as a click event tells it: what a tap has, and "txt", the words of its first tap,
+     * which the library takes out when the SDK may not tell them now
+     * @param timestampMs when its first tap happened, in milliseconds since the epoch
+     * @param recordedBySdk true when the SDK records it after this call, with what the segmentation then has
+     */
+    void onRageClick(@NonNull Map<String, Object> segmentation, long timestampMs, boolean recordedBySdk);
+
+    /**
+     * The "session-replay" consent was given or withdrawn.
      *
      * @param given true when it was given
      */
@@ -51,20 +87,25 @@ public interface SessionReplayHooks {
     /** The SDK behavior settings in use changed, also when a setting went back to its default */
     void onSettingsChanged();
 
-    /** The device ID changed */
-    void onDeviceIdChanged();
+    /**
+     * The device ID changed, also when the offline (temporary ID) mode ends.
+     *
+     * @param withoutMerge true when another user goes on, false when it is the same one with another device ID
+     */
+    void onDeviceIdChanged(boolean withoutMerge);
 
     /**
      * The user goes on with another device ID, and the server merges the one they had into it. Called before
-     * {@link #onDeviceIdChanged()}.
+     * {@link #onDeviceIdChanged(boolean)}.
      *
      * @param oldDeviceId the device ID before the merge
      * @param newDeviceId the device ID now
      */
-    void onDeviceIdMerged(@NonNull String oldDeviceId, @NonNull String newDeviceId);
+    void onDeviceIdMerged(@NonNull String oldDeviceId, @NonNull DeviceIdentity newDeviceId);
 
     /**
-     * The app recorded an event.
+     * An event was recorded: one of the app, or a click event of the SDK, "[CLY]_action", such as a rage click. The events
+     * of the library itself are not told.
      *
      * @param key the key as the app gave it, before it is cut to the key length limit
      * @param segmentation its segmentation, or null when it has none

@@ -2,15 +2,20 @@ package ly.count.android.sdk;
 
 import android.app.Activity;
 import android.content.Context;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.Window;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import java.io.File;
-import java.io.IOException;
-import java.net.HttpURLConnection;
-import java.net.URL;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
+import ly.count.android.sdk.internal.DeviceIdentity;
+import ly.count.android.sdk.internal.RequestFile;
+import ly.count.android.sdk.internal.ServerAnswer;
 import ly.count.android.sdk.internal.SessionReplayHooks;
 import ly.count.android.sdk.internal.SessionReplayHost;
 import org.json.JSONException;
@@ -26,12 +31,14 @@ final class ModuleSessionReplay extends ModuleBase {
 
     @Nullable private final SessionReplayHooks hooks;
     @Nullable private final Context context;
+    @Nullable private final Map<String, String> metricOverride;
     private final AtomicBoolean clearStoredDataOnHalt = new AtomicBoolean();
 
     ModuleSessionReplay(@NonNull Countly cly, @NonNull CountlyConfig config) {
         super(cly, config);
         hooks = config.sessionReplayHooks;
         context = config.context != null ? config.context : cly.context_;
+        metricOverride = config.metricOverride;
         L.v("[ModuleSessionReplay] Initialising, library registered: [" + (hooks != null) + "]");
     }
 
@@ -86,6 +93,29 @@ final class ModuleSessionReplay extends ModuleBase {
         }
     }
 
+    /**
+     * Tells the library of a touch in the window of an activity.
+     *
+     * @param event the touch
+     * @param window the window
+     * @return true when the library asks for the tap and the rage clicks, false also without the library
+     */
+    boolean onTouch(@NonNull MotionEvent event, @NonNull Window window) {
+        return hooks != null && hooks.onTouch(event, window);
+    }
+
+    /** Tells the library of a tap, see {@link SessionReplayHooks#onTap(View, Map, long)}. */
+    @Nullable String onTap(@NonNull View element, @NonNull Map<String, Object> segmentation, long timestampMs) {
+        return hooks != null ? hooks.onTap(element, segmentation, timestampMs) : null;
+    }
+
+    /** Tells the library of a rage click, see {@link SessionReplayHooks#onRageClick(Map, long, boolean)}. */
+    void onRageClick(@NonNull Map<String, Object> segmentation, long timestampMs, boolean recordedBySdk) {
+        if (hooks != null) {
+            hooks.onRageClick(segmentation, timestampMs, recordedBySdk);
+        }
+    }
+
     @Override
     void onConsentChanged(@NonNull final List<String> consentChangeDelta, final boolean newConsent, @NonNull final ModuleConsent.ConsentChangeSource changeSource) {
         if (hooks != null && consentChangeDelta.contains(Countly.CountlyFeatureNames.sessionReplay)) {
@@ -100,10 +130,18 @@ final class ModuleSessionReplay extends ModuleBase {
         }
     }
 
+    /** Called before the device ID of another user is set: what that user does is no part of the stream recorded until now. */
+    void onUserLeaves() {
+        ConnectionQueue connectionQueue = _cly.connectionQueue_;
+        if (hooks != null && connectionQueue != null) {
+            connectionQueue.recordingStreamId.set(null);
+        }
+    }
+
     @Override
     void deviceIdChanged(boolean withoutMerge) {
         if (hooks != null) {
-            hooks.onDeviceIdChanged();
+            hooks.onDeviceIdChanged(withoutMerge);
         }
     }
 
@@ -111,16 +149,16 @@ final class ModuleSessionReplay extends ModuleBase {
      * Tells the library that the server merges the user's device ID into a new one.
      *
      * @param oldDeviceId the device ID before the merge
-     * @param newDeviceId the device ID now
+     * @param newDeviceId the device ID now, with its type
      */
-    void onDeviceIdMerged(@NonNull String oldDeviceId, @NonNull String newDeviceId) {
+    void onDeviceIdMerged(@NonNull String oldDeviceId, @NonNull DeviceId.Snapshot newDeviceId) {
         if (hooks != null) {
-            hooks.onDeviceIdMerged(oldDeviceId, newDeviceId);
+            hooks.onDeviceIdMerged(oldDeviceId, new DeviceIdentity(newDeviceId.id, newDeviceId.type));
         }
     }
 
     /**
-     * Tells the library of an event the app recorded.
+     * Tells the library of an event the app recorded, or of a click event of the SDK.
      *
      * @param key the key as the app gave it
      * @param segmentation its segmentation, or null
@@ -179,13 +217,14 @@ final class ModuleSessionReplay extends ModuleBase {
             return isLive() && consentProvider.getConsent(Countly.CountlyFeatureNames.sessionReplay) && configProvider.getTrackingEnabled() && deviceId() != null;
         }
 
-        @Override public boolean isConsentGiven() {
-            return isLive() && consentProvider.getConsent(Countly.CountlyFeatureNames.sessionReplay);
-        }
-
         @Override @Nullable public JSONObject behaviorSettings() {
             ModuleConfiguration configurationModule = _cly.moduleConfiguration;
             return configurationModule != null ? configurationModule.sessionReplaySettings.get() : null;
+        }
+
+        @Override public long behaviorSettingsTime() {
+            ModuleConfiguration configurationModule = _cly.moduleConfiguration;
+            return configurationModule != null ? configurationModule.sessionReplaySettingsTime.get() : 0;
         }
 
         @Override @NonNull public String currentViewName() {
@@ -205,26 +244,36 @@ final class ModuleSessionReplay extends ModuleBase {
         }
 
         @Override public void recordEvent(@NonNull String key, @NonNull Map<String, Object> segmentation, long timestampMs) {
-            if (!isConsentGiven()) {
+            recordEvents(key, Collections.singletonList(segmentation), Collections.singletonList(timestampMs));
+        }
+
+        @Override public void recordEvents(@NonNull String key, @NonNull List<Map<String, Object>> segmentations, @NonNull List<Long> timestampsMs) {
+            if (!isLive() || !consentProvider.getConsent(Countly.CountlyFeatureNames.sessionReplay)) {
                 return;
             }
-            // the taps a study records are clicks, which have a consent of their own
+            // the taps of a recording are clicks, which have a consent of their own
             if (ModuleEvents.ACTION_EVENT_KEY.equals(key) && !consentProvider.getConsent(Countly.CountlyFeatureNames.clicks)) {
                 return;
             }
 
-            EventQueueProvider eventQueue = _cly.config_ != null ? _cly.config_.eventQueueProvider : null;
             SafeIDGenerator idGenerator = _cly.config_ != null ? _cly.config_.safeEventIDGenerator : null;
-            if (eventQueue == null || idGenerator == null) {
+            ModuleRequestQueue requestQueueModule = _cly.moduleRequestQueue;
+            if (idGenerator == null || requestQueueModule == null) {
                 return;
             }
 
-            UtilsTime.Instant instant = UtilsTime.Instant.get(Math.max(0, timestampMs));
-            eventQueue.recordEventToEventQueue(key, segmentation, 1, 0, 0, instant.timestampMs, instant.hour, instant.dow, idGenerator.GenerateValue(), null, viewIdProvider.getCurrentViewId(), null);
-            ModuleRequestQueue requestQueueModule = _cly.moduleRequestQueue;
-            if (requestQueueModule != null) {
-                requestQueueModule.sendEventsIfNeeded(false);
+            List<Event> events = new ArrayList<>();
+            for (int index = 0; index < segmentations.size(); index++) {
+                UtilsTime.Instant instant = UtilsTime.Instant.get(Math.max(0, timestampsMs.get(index)));
+                Event event = new Event(key, instant.timestampMs, instant.hour, instant.dow);
+                event.segmentation = segmentations.get(index);
+                event.count = 1;
+                event.id = idGenerator.GenerateValue();
+                event.cvid = viewIdProvider.getCurrentViewId();
+                events.add(event);
             }
+            L.d("[ModuleSessionReplay] recordEvents, key: [" + key + "], count: [" + events.size() + "]");
+            requestQueueModule.addToEventQueue(events);
         }
 
         @Override public void setRecordingStream(@Nullable String stream) {
@@ -245,7 +294,7 @@ final class ModuleSessionReplay extends ModuleBase {
                 sdk.put("version", _cly.COUNTLY_SDK_VERSION_STRING);
                 info.put("sdk", sdk);
 
-                String appVersion = deviceInfo.mp.getAppVersion(hostContext);
+                String appVersion = deviceInfo.getAppVersionWithOverride(hostContext, metricOverride);
                 if (appVersion != null && !appVersion.isEmpty()) {
                     info.put("app_version", appVersion);
                 }
@@ -261,36 +310,18 @@ final class ModuleSessionReplay extends ModuleBase {
             return info;
         }
 
-        @Override @Nullable public String serverUrl() {
-            return baseInfoProvider.getServerURL();
-        }
-
         @Override @Nullable public String appKey() {
             return baseInfoProvider.getAppKey();
         }
 
-        @Override @Nullable public String deviceId() {
-            if (deviceIdProvider.isTemporaryIdEnabled()) {
-                return null;
-            }
-            String deviceId = deviceIdProvider.getDeviceId();
-            return deviceId == null || deviceId.isEmpty() ? null : deviceId;
+        @Override @Nullable public DeviceIdentity deviceId() {
+            DeviceId.Snapshot current = deviceIdProvider.getDeviceIdInstance().snapshot();
+            boolean isOfAUser = Utils.isNotNullOrEmpty(current.id) && !DeviceId.temporaryCountlyDeviceId.equals(current.id);
+            return isOfAUser ? new DeviceIdentity(current.id, current.type) : null;
         }
 
-        @Override public boolean isNetworkingAllowed() {
-            return configProvider.getNetworkingEnabled();
-        }
-
-        @Override public int socketTag() {
-            return UtilsNetworking.SOCKET_TAG;
-        }
-
-        @Override @NonNull public HttpURLConnection openConnection(@NonNull URL url) throws IOException {
-            return requestQueueProvider.createConnectionProcessor().openConnection(url);
-        }
-
-        @Override @NonNull public String signedQuery(@NonNull String query) {
-            return requestQueueProvider.createConnectionProcessor().signedQuery(query);
+        @Override @Nullable public ServerAnswer sendFile(@NonNull String endpoint, @NonNull DeviceIdentity deviceId, @NonNull Map<String, String> fields, @NonNull RequestFile file) {
+            return requestQueueProvider.sendFile(endpoint, new DeviceId.Snapshot(deviceId.id, deviceId.type), fields, file);
         }
 
         @Override @NonNull public File storageDirectory() {

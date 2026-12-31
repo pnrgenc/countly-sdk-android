@@ -1,6 +1,5 @@
 package ly.count.android.sdk.sessionreplay;
 
-import android.app.Activity;
 import android.content.Context;
 import android.os.Handler;
 import android.os.Looper;
@@ -22,6 +21,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicBoolean;
+import ly.count.android.sdk.internal.DeviceIdentity;
 import ly.count.android.sdk.internal.SessionReplayHost;
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -37,7 +37,6 @@ import org.json.JSONObject;
  */
 final class SessionReplayController {
     static final String EVENT_RECORDING_START = "[CLY]_recording_start";
-    static final String EVENT_ACTION = "[CLY]_action";
 
     static final String TRIGGER_CRASH = "crash";
     static final String TRIGGER_EVENT = "event";
@@ -60,11 +59,13 @@ final class SessionReplayController {
     private final SessionReplayUploader uploader;
     private final Handler handler;
     private final ExecutorService packExecutor;
-    private final boolean maskAllTextByDeveloper;
-    private final String stream;
+    // the options of the app, by the keys of the settings of the server
+    @Nullable private final JSONObject options;
     private final SessionReplayDayCount dayCount;
     private final SessionReplaySender sender;
 
+    // the server takes all that names one stream for one user's, so each user has their own
+    private String stream = SessionReplayRules.randomId("s");
     private boolean isStopped;
     private boolean isForeground;
     // read also off the main thread, by sendRecording
@@ -93,26 +94,20 @@ final class SessionReplayController {
     // what waits a moment before it is sent, in case it shows a screen that turns out to be hidden
     private final List<WaitingChunks> waiting = new ArrayList<>();
     private long lastActivity;
+    // a rage click that began before this is another user's, or can have words that are hidden by now
+    private long clicksSince;
     private int generation;
+    // where the finger was last, in dp
+    private int fingerX;
+    private int fingerY;
 
     private final SessionReplayTouches touches = new SessionReplayTouches(new SessionReplayTouches.Listener() {
         @Override public void onPointer(float x, float y, int kind, long timestamp) {
-            addToCurrentChunk(currentChunk == null ? null : currentChunk.pointer, timestamp, Math.round(x), Math.round(y), kind);
-        }
-
-        @Override public void onTap(float x, float y, @Nullable View target, long timestamp) {
-            recordTap(x, y, target, timestamp);
+            fingerX = Math.round(x);
+            fingerY = Math.round(y);
+            addToCurrentChunk(currentChunk == null ? null : currentChunk.pointer, timestamp, fingerX, fingerY, kind);
         }
     });
-    private final WindowTouchCallback.TouchListener touchListener = new WindowTouchCallback.TouchListener() {
-        @Override public void onTouch(@NonNull MotionEvent event, @NonNull Window window) {
-            try {
-                handleTouch(event, window);
-            } catch (RuntimeException e) {
-                host.log().w("[SessionReplayController] a touch could not be read");
-            }
-        }
-    };
 
     private final Runnable captureTick = new Runnable() {
         @Override public void run() {
@@ -134,11 +129,11 @@ final class SessionReplayController {
         }
     };
 
-    SessionReplayController(@NonNull Context context, @NonNull SessionReplayHost host, @NonNull ScreenSource screens, @NonNull File directory, boolean maskAllText) {
+    SessionReplayController(@NonNull Context context, @NonNull SessionReplayHost host, @NonNull ScreenSource screens, @NonNull File directory, @Nullable JSONObject options) {
         this.context = context.getApplicationContext() != null ? context.getApplicationContext() : context;
         this.host = host;
         this.screens = screens;
-        this.maskAllTextByDeveloper = maskAllText;
+        this.options = options;
         this.handler = new GuardedHandler();
         this.packExecutor = Executors.newSingleThreadExecutor(work -> {
             Thread thread = new Thread(work, "CountlySessionReplayPack");
@@ -146,10 +141,9 @@ final class SessionReplayController {
             thread.setUncaughtExceptionHandler((failed, error) -> host.log().w("[SessionReplayController] a recording chunk could not be packed, error: [" + error + "]"));
             return thread;
         });
-        this.stream = SessionReplayRules.randomId("s");
         this.uploader = new SessionReplayUploader(new File(directory, QUEUE_DIRECTORY_NAME), host);
         this.dayCount = new SessionReplayDayCount(directory, packExecutor);
-        this.sender = new SessionReplaySender(host, uploader, packExecutor, stream);
+        this.sender = new SessionReplaySender(host, uploader, packExecutor);
         dayCount.restore();
     }
 
@@ -157,7 +151,7 @@ final class SessionReplayController {
     private static final int MOST_FAILURES = 10;
     private int failures;
 
-    /** Chunks that are sent after a moment */
+    /** Chunks that are sent, or clicks that are recorded, after a moment */
     private final class WaitingChunks implements Runnable {
         final List<SessionReplayChunk> chunks;
         private final Runnable send;
@@ -241,31 +235,26 @@ final class SessionReplayController {
         });
     }
 
+    /**
+     * Starts recording when the consent is given. When it is withdrawn nothing more is recorded: the recordings in
+     * progress are closed, and what was recorded until then is still sent.
+     *
+     * @param given true when the consent was given
+     */
     void onConsentChanged(final boolean given) {
         runOnMain(new Runnable() {
             @Override public void run() {
-                if (given) {
-                    applyCaptureState();
-                    return;
+                if (!given) {
+                    closeOpenRecordings();
+                    stopCapture();
                 }
-                // nothing recorded before the consent was withdrawn is sent: neither what is kept in memory nor the chunks
-                // that wait to be sent, also the ones still being packed, which reach the uploader first
-                stopCapture();
-                try {
-                    packExecutor.execute(new Runnable() {
-                        @Override public void run() {
-                            uploader.removeAll();
-                        }
-                    });
-                } catch (RuntimeException ignored) {
-                    // recording was shut down
-                }
+                applyCaptureState();
             }
         });
     }
 
     /** Sends what was recorded under a device ID merged into another one under that one, also what is still being packed */
-    void onDeviceIdMerged(@NonNull final String oldDeviceId, @NonNull final String newDeviceId) {
+    void onDeviceIdMerged(@NonNull final String oldDeviceId, @NonNull final DeviceIdentity newDeviceId) {
         runOnMain(new Runnable() {
             @Override public void run() {
                 try {
@@ -281,7 +270,33 @@ final class SessionReplayController {
         });
     }
 
-    /** Looks again at whether the screen should be recorded: after new settings, a device ID change or the SDK start */
+    /**
+     * Goes on under a new device ID. When it is the one of another user, what is open belongs to the user before: it ends
+     * and is sent.
+     *
+     * @param withoutMerge true when another user goes on
+     */
+    void onDeviceIdChanged(final boolean withoutMerge) {
+        runOnMain(new Runnable() {
+            @Override public void run() {
+                if (withoutMerge) {
+                    // before what waits is sent, so that no click of the user before is recorded for the next one
+                    stream = SessionReplayRules.randomId("s");
+                    closeOpenRecordings();
+                    stopCapture();
+                    studyEndedIdle = false;
+                }
+                DeviceIdentity deviceId = host.deviceId();
+                if (deviceId != null) {
+                    // through the pack thread, as a merge, so that what was recorded before goes first
+                    sender.onPackThread(() -> uploader.useDeviceId(deviceId.id));
+                }
+                applyCaptureState();
+            }
+        });
+    }
+
+    /** Looks again at whether the screen should be recorded: after new settings or the SDK start */
     void ensureCapture() {
         runOnMain(new Runnable() {
             @Override public void run() {
@@ -300,10 +315,10 @@ final class SessionReplayController {
             @Override public void run() {
                 isShutDown = true;
                 stopCapture();
-                touches.unwatchAll(touchListener);
                 handler.removeCallbacksAndMessages(null);
                 if (removeChunks) {
                     dayCount.forget();
+                    sender.onPackThread(uploader::deleteFiles);
                 }
                 packExecutor.shutdown();
                 uploader.stop(removeChunks);
@@ -311,11 +326,10 @@ final class SessionReplayController {
         });
     }
 
-    void onActivityResumed(@NonNull final Activity activity) {
+    void onActivityResumed() {
         runOnMain(new Runnable() {
             @Override public void run() {
                 isForeground = true;
-                watchTouches(activity.getWindow());
                 applyCaptureState();
             }
         });
@@ -352,10 +366,9 @@ final class SessionReplayController {
     }
 
     /** The device ID to record under, or null when nothing may be recorded now: no device ID, no consent, stopped or in the background */
-    @Nullable private String deviceIdToRecord() {
-        String deviceId = host.deviceId();
+    @Nullable private DeviceIdentity deviceIdToRecord() {
         boolean mayRecord = !isStopped && isForeground && host.isRecordingAllowed();
-        return mayRecord && deviceId != null && !deviceId.isEmpty() ? deviceId : null;
+        return mayRecord ? host.deviceId() : null;
     }
 
     /** Starts or stops recording the screen as the consent, the settings, the device ID and the app being shown allow */
@@ -364,11 +377,12 @@ final class SessionReplayController {
             return;
         }
 
-        currentSettings.set(SessionReplaySettings.resolve(host.behaviorSettings(), maskAllTextByDeveloper, System.currentTimeMillis()));
+        currentSettings.set(SessionReplaySettings.resolve(host.behaviorSettings(), options, System.currentTimeMillis()));
 
-        String deviceId = deviceIdToRecord();
+        DeviceIdentity deviceId = deviceIdToRecord();
         if (deviceId == null) {
             stopCapture();
+            followPrivacy(host.appKey());
             return;
         }
 
@@ -381,7 +395,7 @@ final class SessionReplayController {
         capturedAppKey = appKey;
         followPrivacy(appKey);
 
-        bufferWanted.set(settings().enabled && SessionReplayRules.sampleUnit(deviceId) < settings().sampleRate);
+        bufferWanted.set(settings().enabled && SessionReplayRules.sampleUnit(deviceId.id) < settings().sampleRate);
         SessionReplayRecording recording = studyRecording;
         JSONObject current = settings().study;
         if (recording != null && (current == null || !current.optString("id").equals(recording.studyId))) {
@@ -412,12 +426,12 @@ final class SessionReplayController {
     }
 
     /** Starts reading the screen, or goes on with a new device ID and the masking the settings ask for */
-    private void followCapture(@NonNull String deviceId) {
+    private void followCapture(@NonNull DeviceIdentity deviceId) {
         if (!capturing.get()) {
             startCapture();
         }
         SessionReplayOpenChunk open = currentChunk;
-        if (open != null && !deviceId.equals(open.deviceId)) {
+        if (open != null && (open.deviceId == null || !deviceId.id.equals(open.deviceId.id))) {
             // a chunk shows one user: the one captured under the device ID before ends here
             seal();
         }
@@ -438,8 +452,13 @@ final class SessionReplayController {
      */
     private void dropFramesWithUnmaskedText() {
         host.log().d("[SessionReplayController] more is hidden from now on, the frames read before are dropped, keptChunkCount: [" + keptChunks.keptCount() + "], openRecordingCount: [" + keptChunks.openCount() + "]");
-        keptChunks.dropFrames();
+        JSONObject told = settings().told(host.behaviorSettingsTime());
+        keptChunks.dropFrames(told);
+        if (studyRecording != null) {
+            studyRecording.settings = told;
+        }
         dropWaiting();
+        clicksSince = System.currentTimeMillis();
         if (currentChunk != null) {
             beginChunk();
         }
@@ -457,6 +476,7 @@ final class SessionReplayController {
         hiddenScreensUsed = settings().hiddenScreens;
         hiddenScreens.reset(hidesAtStart);
         lastActivity = System.currentTimeMillis();
+        clicksSince = lastActivity;
         host.setRecordingStream(stream);
 
         beginChunk();
@@ -491,7 +511,6 @@ final class SessionReplayController {
         studyRecording = null;
         keptChunks.clear();
         dropWaiting();
-        touches.forgetTaps();
         host.setRecordingStream(null);
     }
 
@@ -555,6 +574,7 @@ final class SessionReplayController {
 
         host.log().d("[SessionReplayController] the screen is one the project hides, hides: [" + recorder.hides + "]");
         long since = now - SessionReplayHiddenScreens.CHANGE_MS;
+        clicksSince = now;
         Set<SessionReplayChunk> recent = keptChunks.all();
         for (WaitingChunks chunks : waiting) {
             recent.addAll(chunks.chunks);
@@ -570,7 +590,7 @@ final class SessionReplayController {
         }
     }
 
-    /** Sends chunks: at once, or after a moment while the project hides screens, so that what turns out to show one can still be dropped */
+    /** Sends chunks, or records clicks: at once, or after a moment while the project hides screens, so that what turns out to show one can still be dropped */
     private void sendSoon(@NonNull List<SessionReplayChunk> chunks, @NonNull Runnable send) {
         if (isEnding || settings().hiddenScreens.isEmpty()) {
             sendWaiting();
@@ -686,7 +706,8 @@ final class SessionReplayController {
 
     /** Starts a study recording with the limits the study gives */
     private void startStudyRecording(@NonNull JSONObject study) {
-        SessionReplayRecording recording = SessionReplayRecording.study(study, currentChunk != null ? currentChunk.t0 : System.currentTimeMillis(), host);
+        SessionReplayRecording recording = SessionReplayRecording.study(study, stream, currentChunk != null ? currentChunk.t0 : System.currentTimeMillis(), host);
+        recording.settings = settings().told(host.behaviorSettingsTime());
         studyRecording = recording;
         host.log().d("[SessionReplayController] a study recording starts, study: [" + recording.studyId + "], recording: [" + recording.id + "]");
         recordStartOfRecording(recording);
@@ -733,11 +754,17 @@ final class SessionReplayController {
         sealOnTime();
 
         long now = System.currentTimeMillis();
-        final SessionReplayRecording recording = SessionReplayRecording.triggered(recordingId != null ? recordingId : SessionReplayRules.randomId("r"), type, key, now);
+        final SessionReplayRecording recording = SessionReplayRecording.triggered(recordingId != null ? recordingId : SessionReplayRules.randomId("r"), stream, type, key, now);
+        recording.settings = settings().told(host.behaviorSettingsTime());
         int keptCount = keptChunks.keptCount();
         keptChunks.open(recording, now);
         host.log().d("[SessionReplayController] a recording was triggered, trigger: [" + type + "], recording: [" + recording.id + "], keptChunkCount: [" + keptCount + "]");
         recordStartOfRecording(recording);
+        List<SessionReplayClick> clicks = new ArrayList<>();
+        for (SessionReplayChunk chunk : recording.chunks) {
+            clicks.addAll(chunk.clicks);
+        }
+        recordClicks(clicks);
 
         long after = Math.max(0, Math.min(settings().after, settings().maxDuration));
         final int scheduledGeneration = generation;
@@ -815,50 +842,106 @@ final class SessionReplayController {
 
     // Touches
 
-    /** Follows the touches a window gets */
-    private void watchTouches(@Nullable Window window) {
-        if (!touches.watch(window, touchListener)) {
-            host.log().w("[SessionReplayController] the touches of a window can not be followed");
+    /**
+     * Follows a touch the SDK got from a window of the app. Main thread only.
+     *
+     * @param event the touch
+     * @param window the window
+     * @return true when the SDK should look for a tap and for rage clicks with it, as what the user does is recorded
+     */
+    boolean onTouch(@NonNull MotionEvent event, @NonNull Window window) {
+        try {
+            return handleTouch(event, window);
+        } catch (RuntimeException e) {
+            host.log().w("[SessionReplayController] a touch could not be read");
+            return false;
         }
     }
 
-    /** Adds a touch to the pointer track and records a tap, and starts again a study recording that ended idle */
-    private void handleTouch(@NonNull MotionEvent event, @Nullable Window window) {
+    /** Adds a touch to the pointer track, and starts again a study recording that ended idle */
+    private boolean handleTouch(@NonNull MotionEvent event, @NonNull Window window) {
         if (studyEndedIdle) {
             // a study recording that ended while the user was idle starts again with the next touch
             studyEndedIdle = false;
             applyCaptureState();
         }
         if (!capturing.get()) {
-            return;
+            return false;
         }
         long now = System.currentTimeMillis();
         lastActivity = now;
         followHiddenScreens();
         if (recorder != null && recorder.hides == SessionReplayHiddenScreens.ALL) {
             // where a finger goes can tell what the screen shows
-            return;
+            return false;
         }
         touches.follow(event, window, context.getResources().getDisplayMetrics().density, now);
+        SessionReplayRecording study = studyRecording;
+        return !touches.isTouchHidden() && (bufferWanted.get() || study != null && study.collectsInteractions());
     }
 
-    /** Records a tap as an event while a study that collects interactions is recording */
-    private void recordTap(float x, float y, @Nullable View view, long timestamp) {
-        SessionReplayRecording recording = studyRecording;
-        if (recording == null || !recording.collectsTaps()) {
+    /**
+     * Keeps a tap the SDK found, with the words the recording shows on what was tapped. Main thread only.
+     *
+     * @param element the tapped view
+     * @param segmentation where it was and on what, as the SDK tells it
+     * @param timestamp when, in milliseconds
+     * @return the words, or null when the recording shows none
+     */
+    @Nullable String onTap(@NonNull final View element, @NonNull final Map<String, Object> segmentation, final long timestamp) {
+        runGuarded(() -> {
+            SessionReplayOpenChunk chunk = currentChunk;
+            // while the screen can not be read, the scene read last can show what is hidden since then
+            String words = recorder == null || chunk == null || chunk.frames.isEmpty() ? null : recorder.wordsOn(element, fingerX, fingerY);
+            if (words != null) {
+                segmentation.put("txt", words);
+            }
+            keepClick(segmentation, timestamp);
+        });
+        return (String) segmentation.get("txt");
+    }
+
+    /**
+     * Keeps a rage click the SDK found and does not record itself. One it records leaves now, so it loses its words when they
+     * may not be told, or when the screen can still turn out to be hidden. Main thread only.
+     *
+     * @param segmentation where it was, on what and with which words, as the SDK tells it
+     * @param timestamp when its first tap was, in milliseconds
+     * @param recordedBySdk whether the SDK records it
+     */
+    void onRageClick(@NonNull final Map<String, Object> segmentation, final long timestamp, final boolean recordedBySdk) {
+        runGuarded(() -> {
+            boolean mayBeTold = timestamp >= clicksSince;
+            if (!recordedBySdk && mayBeTold) {
+                keepClick(segmentation, timestamp);
+            } else if (!mayBeTold || !settings().hiddenScreens.isEmpty()) {
+                segmentation.remove("txt");
+            }
+        });
+    }
+
+    /** Keeps a click with what the current chunk shows, and records it at once while a recording wants it */
+    private void keepClick(@NonNull Map<String, Object> segmentation, long timestamp) {
+        SessionReplayOpenChunk chunk = currentChunk;
+        if (!capturing.get() || chunk == null || chunk.clicks.size() >= SessionReplayClick.MOST_IN_CHUNK) {
             return;
         }
-
-        Map<String, Object> segmentation = SessionReplayTouches.tapSegmentation(x, y, SessionReplayScreen.describe(context), screens.currentViewName());
-        if (view != null) {
-            SessionReplayTouches.describeTarget(segmentation, view, recorder);
+        SessionReplayClick click = new SessionReplayClick(segmentation, timestamp);
+        chunk.clicks.add(click);
+        SessionReplayRecording study = studyRecording;
+        if (keptChunks.openCount() > 0 || study != null && study.collectsInteractions()) {
+            recordClicks(Collections.singletonList(click));
         }
-        host.recordEvent(EVENT_ACTION, new HashMap<>(segmentation), timestamp);
+    }
 
-        // several fast taps on one spot are reported once more, as a sign that nothing seemed to happen
-        if (touches.isRageTap(x, y, timestamp)) {
-            segmentation.put("type", "rage_click");
-            host.recordEvent(EVENT_ACTION, segmentation, timestamp);
-        }
+    /** Records the clicks that are not recorded yet, when chunks can be sent and only for the user who made them, in the app they were made in */
+    private void recordClicks(@NonNull final List<SessionReplayClick> clicks) {
+        final String streamOfUser = stream;
+        final String appKey = capturedAppKey;
+        sendSoon(Collections.<SessionReplayChunk>emptyList(), () -> {
+            if (streamOfUser.equals(stream) && Objects.equals(appKey, host.appKey())) {
+                SessionReplayClick.record(clicks, host);
+            }
+        });
     }
 }

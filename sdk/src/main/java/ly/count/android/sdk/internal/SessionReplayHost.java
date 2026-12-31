@@ -5,9 +5,7 @@ import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.annotation.RestrictTo;
 import java.io.File;
-import java.io.IOException;
-import java.net.HttpURLConnection;
-import java.net.URL;
+import java.util.List;
 import java.util.Map;
 import ly.count.android.sdk.ModuleLog;
 import org.json.JSONObject;
@@ -26,7 +24,7 @@ public interface SessionReplayHost {
     @NonNull Context context();
 
     /**
-     * Whether the user may be recorded now: the "session_replay" consent is given, tracking is on and the device ID
+     * Whether the user may be recorded now: the "session-replay" consent is given, tracking is on and the device ID
      * is not a temporary one.
      *
      * @return true when recording is allowed
@@ -34,19 +32,18 @@ public interface SessionReplayHost {
     boolean isRecordingAllowed();
 
     /**
-     * Whether the "session_replay" consent is given now. Recordings, also the ones kept from an earlier run, are sent
-     * only while it is.
-     *
-     * @return true when it is given
-     */
-    boolean isConsentGiven();
-
-    /**
      * The Session Replay settings ("rec" and the keys that start with "rec_") of the SDK behavior settings in use.
      *
      * @return the settings, or null when the behavior settings have none
      */
     @Nullable JSONObject behaviorSettings();
+
+    /**
+     * When the server gave the SDK behavior settings in use, the "t" of its answer.
+     *
+     * @return the time in milliseconds since the epoch, or 0 when no answer is in use
+     */
+    long behaviorSettingsTime();
 
     /**
      * The name of the view the user is on, as the app gave it.
@@ -72,13 +69,22 @@ public interface SessionReplayHost {
 
     /**
      * Records an event of the library into the event queue, outside the chain of the app's own events, while the
-     * "session_replay" consent is given. A tap, "[CLY]_action", also needs the "clicks" consent.
+     * "session-replay" consent is given. A click event, "[CLY]_action", needs the "clicks" consent as well.
      *
      * @param key the key of the event
      * @param segmentation the segmentation of the event
      * @param timestampMs when it happened, in milliseconds since the epoch
      */
     void recordEvent(@NonNull String key, @NonNull Map<String, Object> segmentation, long timestampMs);
+
+    /**
+     * Records several events of one key as {@link #recordEvent(String, Map, long)} records each of them, but written together.
+     *
+     * @param key the key of the events
+     * @param segmentations the segmentation of each event, in the order they are recorded in
+     * @param timestampsMs when each of them happened, in milliseconds since the epoch
+     */
+    void recordEvents(@NonNull String key, @NonNull List<Map<String, Object>> segmentations, @NonNull List<Long> timestampsMs);
 
     /**
      * Names the stream that is recorded in the requests the SDK creates from now on.
@@ -95,13 +101,6 @@ public interface SessionReplayHost {
     @NonNull JSONObject recordingInfo();
 
     /**
-     * The URL of the server the SDK sends to.
-     *
-     * @return the URL, or null when there is none
-     */
-    @Nullable String serverUrl();
-
-    /**
      * The app key the SDK sends with.
      *
      * @return the app key, or null when there is none
@@ -109,45 +108,24 @@ public interface SessionReplayHost {
     @Nullable String appKey();
 
     /**
-     * The device ID recordings belong to.
+     * The device ID recordings belong to, with its type.
      *
      * @return the device ID, or null while it is a temporary one
      */
-    @Nullable String deviceId();
+    @Nullable DeviceIdentity deviceId();
 
     /**
-     * Whether the SDK may send to the server now.
+     * Sends a file with some fields as a request of the SDK, and waits for the answer: not for the main thread. The
+     * parameters every request has come before the fields and are made at each call.
      *
-     * @return false while networking is turned off
+     * @param endpoint the path on the server
+     * @param deviceId the device ID the request is filed under
+     * @param fields the fields, in the order they are sent in
+     * @param file the file
+     * @return the answer, with the status 0 when none came, or null when the SDK may send nothing now: networking is turned
+     * off, the offline (temporary ID) mode is on, or the SDK halted
      */
-    boolean isNetworkingAllowed();
-
-    /**
-     * The tag the SDK puts on the sockets of its own requests, so that the traffic counts as the SDK's and StrictMode
-     * reports no untagged socket.
-     *
-     * @return the tag for TrafficStats
-     */
-    int socketTag();
-
-    /**
-     * Opens a connection to the server as the SDK does for its own requests: with its TLS settings, its timeouts and
-     * its custom headers. Nothing is sent yet.
-     *
-     * @param url where to connect
-     * @return the connection
-     * @throws IOException when it can not be opened
-     */
-    @NonNull HttpURLConnection openConnection(@NonNull URL url) throws IOException;
-
-    /**
-     * Signs the query string of a request as the SDK does its own when it was given a salt for parameter tampering
-     * protection.
-     *
-     * @param query the url encoded query string
-     * @return the query string with its checksum, or as it was given when there is no salt
-     */
-    @NonNull String signedQuery(@NonNull String query);
+    @Nullable ServerAnswer sendFile(@NonNull String endpoint, @NonNull DeviceIdentity deviceId, @NonNull Map<String, String> fields, @NonNull RequestFile file);
 
     /**
      * The folder the library keeps its files in, separate for each SDK instance.

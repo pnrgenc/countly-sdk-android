@@ -2,7 +2,9 @@ package ly.count.android.sdk.sessionreplay;
 
 import android.app.Activity;
 import android.os.Build;
+import android.view.MotionEvent;
 import android.view.View;
+import android.view.Window;
 import android.view.inspector.WindowInspector;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -15,16 +17,18 @@ import java.util.concurrent.atomic.AtomicReference;
 import ly.count.android.sdk.Countly;
 import ly.count.android.sdk.CountlyConfig;
 import ly.count.android.sdk.ModuleLog;
+import ly.count.android.sdk.internal.DeviceIdentity;
 import ly.count.android.sdk.internal.SessionReplayHooks;
 import ly.count.android.sdk.internal.SessionReplayHost;
 
 /**
  * Session Replay for the Countly Android SDK: records what the screens of the app show as boxes, colors and text,
  * never as pictures of the screen, together with touches, and sends a recording for a Behaviour study or when a
- * trigger set in the SDK behavior settings fires.
+ * trigger fires.
  * <p>
- * Enable it on the config of the SDK instance before that instance is initialised. Recording needs the
- * "session_replay" consent, also when consents are not required.
+ * Enable it on the config of the SDK instance before that instance is initialised. It records once a
+ * {@link SessionReplayConfig} or the SDK behavior settings of the server turn it on. What a user types is never recorded, and
+ * they can hide more or less of the other texts. When consent is required, recording needs the "session-replay" consent.
  */
 public final class CountlySessionReplay {
     private static final Object INSTANCES_LOCK = new Object();
@@ -76,7 +80,6 @@ public final class CountlySessionReplay {
      * Enables Session Replay for the SDK instance the config starts, with the default settings.
      *
      * @param countlyConfig the config the SDK instance is initialised with
-     * @apiNote This is an EXPERIMENTAL feature, and it can have breaking changes
      */
     public void enable(@Nullable CountlyConfig countlyConfig) {
         enable(countlyConfig, new SessionReplayConfig());
@@ -84,27 +87,26 @@ public final class CountlySessionReplay {
 
     /**
      * Enables Session Replay for the SDK instance the config starts. Call it before the instance is initialised; the
-     * screens are recorded once the instance started and the "session_replay" consent is given.
+     * screens are recorded once the instance started and recording is turned on, here or by the server.
      *
      * @param countlyConfig the config the SDK instance is initialised with
-     * @param replayConfig how Session Replay records; null for the defaults
-     * @apiNote This is an EXPERIMENTAL feature, and it can have breaking changes
+     * @param replayConfig how Session Replay records; null for the defaults. It is read by this call, so what is set on it
+     * later has no effect
      */
     public void enable(@Nullable CountlyConfig countlyConfig, @Nullable SessionReplayConfig replayConfig) {
-        log().i("[SessionReplay] Calling 'enable', textMasking: [" + (replayConfig != null && replayConfig.textMaskingEnabled) + "]");
+        SessionReplayConfig given = replayConfig != null ? replayConfig.copy() : new SessionReplayConfig();
+        log().i("[SessionReplay] Calling 'enable', options: [" + given.options + "]");
         if (countlyConfig == null) {
             log().w("[SessionReplay] enable, omitting the call, the config is null");
             return;
         }
-        config.set(replayConfig != null ? replayConfig : new SessionReplayConfig());
+        config.set(given);
         countlyConfig.setSessionReplayHooks(hooks);
     }
 
     /**
      * Lets Session Replay record again after {@link #stop()}. It records by itself after the SDK starts, so this is
      * only needed after a stop call.
-     *
-     * @apiNote This is an EXPERIMENTAL feature, and it can have breaking changes
      */
     public void start() {
         log().i("[SessionReplay] Calling 'start'");
@@ -118,8 +120,6 @@ public final class CountlySessionReplay {
 
     /**
      * Stops recording until {@link #start()} is called. Recordings in progress are closed and sent.
-     *
-     * @apiNote This is an EXPERIMENTAL feature, and it can have breaking changes
      */
     public void stop() {
         log().i("[SessionReplay] Calling 'stop'");
@@ -132,11 +132,10 @@ public final class CountlySessionReplay {
     }
 
     /**
-     * Sends the last seconds of the screen as a recording, as a trigger set in the SDK behavior settings would.
+     * Sends the last seconds of the screen as a recording, as a trigger would.
      *
      * @param reason a short name for why the recording is sent, shown with it on the dashboard
      * @return the ID of the recording, or null when nothing is recorded now or the daily limit is reached
-     * @apiNote This is an EXPERIMENTAL feature, and it can have breaking changes
      */
     @Nullable public String sendRecording(@Nullable String reason) {
         log().i("[SessionReplay] Calling 'sendRecording', reason: [" + reason + "]");
@@ -152,7 +151,6 @@ public final class CountlySessionReplay {
      * Hides the text of a view and of the views inside it in recordings. The view is still drawn.
      *
      * @param view the view to mask. A null view is ignored with a warning.
-     * @apiNote This is an EXPERIMENTAL feature, and it can have breaking changes
      */
     public void maskView(@Nullable View view) {
         if (canMarkView(view, "maskView")) {
@@ -164,7 +162,6 @@ public final class CountlySessionReplay {
      * Records the text of a view masked with {@link #maskView(View)} again. A view inside a masked view stays masked.
      *
      * @param view the view to unmask. A null view is ignored with a warning.
-     * @apiNote This is an EXPERIMENTAL feature, and it can have breaking changes
      */
     public void unmaskView(@Nullable View view) {
         if (canMarkView(view, "unmaskView")) {
@@ -174,11 +171,10 @@ public final class CountlySessionReplay {
 
     /**
      * Records the text of a view and of the views inside it where every text is masked. What a user types, what is masked
-     * or blocked, and the screens the SDK behavior settings name stay hidden, and an email, a card number, an IBAN or a
+     * or blocked, and the screens that are named to hide more stay hidden, and an email, a card number, an IBAN or a
      * phone number is recorded only as what it is.
      *
      * @param view the view to show. A null view is ignored with a warning.
-     * @apiNote This is an EXPERIMENTAL feature, and it can have breaking changes
      */
     public void showView(@Nullable View view) {
         if (canMarkView(view, "showView")) {
@@ -190,7 +186,6 @@ public final class CountlySessionReplay {
      * Takes back {@link #showView(View)}: the text of the view is masked again where every text is.
      *
      * @param view the view to no longer show. A null view is ignored with a warning.
-     * @apiNote This is an EXPERIMENTAL feature, and it can have breaking changes
      */
     public void unshowView(@Nullable View view) {
         if (canMarkView(view, "unshowView")) {
@@ -202,7 +197,6 @@ public final class CountlySessionReplay {
      * Replaces a view and everything inside it with an empty box in recordings.
      *
      * @param view the view to block. A null view is ignored with a warning.
-     * @apiNote This is an EXPERIMENTAL feature, and it can have breaking changes
      */
     public void blockView(@Nullable View view) {
         if (canMarkView(view, "blockView")) {
@@ -214,7 +208,6 @@ public final class CountlySessionReplay {
      * Records a view blocked with {@link #blockView(View)} again. A view inside a blocked view stays blocked.
      *
      * @param view the view to unblock. A null view is ignored with a warning.
-     * @apiNote This is an EXPERIMENTAL feature, and it can have breaking changes
      */
     public void unblockView(@Nullable View view) {
         if (canMarkView(view, "unblockView")) {
@@ -265,12 +258,17 @@ public final class CountlySessionReplay {
 
         @Override public void onStart(@NonNull SessionReplayHost startedHost) {
             host.set(startedHost);
-            SessionReplayController started = new SessionReplayController(startedHost.context(), startedHost, this, startedHost.storageDirectory(), config.get().textMaskingEnabled);
+            SessionReplayConfig given = config.get();
+            // the SDK did not log yet when the options were set
+            for (String warning : given.warnings) {
+                startedHost.log().w("[SessionReplay] " + warning);
+            }
+            SessionReplayController started = new SessionReplayController(startedHost.context(), startedHost, this, startedHost.storageDirectory(), given.options);
             controller.set(started);
             // an SDK started after the screen was opened hears of its activity before this library starts
             Activity activity = resumedActivity != null ? resumedActivity.get() : null;
             if (activity != null) {
-                started.onActivityResumed(activity);
+                started.onActivityResumed();
             } else {
                 started.ensureCapture();
             }
@@ -280,7 +278,7 @@ public final class CountlySessionReplay {
             resumedActivity = new WeakReference<>(activity);
             SessionReplayController current = controller.get();
             if (current != null) {
-                current.onActivityResumed(activity);
+                current.onActivityResumed();
             }
         }
 
@@ -303,6 +301,23 @@ public final class CountlySessionReplay {
             }
         }
 
+        @Override public boolean onTouch(@NonNull MotionEvent event, @NonNull Window window) {
+            SessionReplayController current = controller.get();
+            return current != null && current.onTouch(event, window);
+        }
+
+        @Override @Nullable public String onTap(@NonNull View element, @NonNull Map<String, Object> segmentation, long timestampMs) {
+            SessionReplayController current = controller.get();
+            return current != null ? current.onTap(element, segmentation, timestampMs) : null;
+        }
+
+        @Override public void onRageClick(@NonNull Map<String, Object> segmentation, long timestampMs, boolean recordedBySdk) {
+            SessionReplayController current = controller.get();
+            if (current != null) {
+                current.onRageClick(segmentation, timestampMs, recordedBySdk);
+            }
+        }
+
         @Override public void onConsentChanged(boolean given) {
             SessionReplayController current = controller.get();
             if (current != null) {
@@ -317,14 +332,14 @@ public final class CountlySessionReplay {
             }
         }
 
-        @Override public void onDeviceIdChanged() {
+        @Override public void onDeviceIdChanged(boolean withoutMerge) {
             SessionReplayController current = controller.get();
             if (current != null) {
-                current.ensureCapture();
+                current.onDeviceIdChanged(withoutMerge);
             }
         }
 
-        @Override public void onDeviceIdMerged(@NonNull String oldDeviceId, @NonNull String newDeviceId) {
+        @Override public void onDeviceIdMerged(@NonNull String oldDeviceId, @NonNull DeviceIdentity newDeviceId) {
             SessionReplayController current = controller.get();
             if (current != null) {
                 current.onDeviceIdMerged(oldDeviceId, newDeviceId);

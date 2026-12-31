@@ -1,52 +1,49 @@
 package ly.count.android.sdk.sessionreplay;
 
-import android.net.TrafficStats;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
-import java.io.ByteArrayOutputStream;
 import java.io.File;
-import java.io.IOException;
-import java.io.InputStream;
-import java.io.OutputStream;
-import java.net.HttpURLConnection;
-import java.net.URL;
-import java.net.URLEncoder;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.UUID;
+import java.util.Set;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import ly.count.android.sdk.DeviceIdType;
+import ly.count.android.sdk.internal.DeviceIdentity;
+import ly.count.android.sdk.internal.RequestFile;
+import ly.count.android.sdk.internal.ServerAnswer;
 import ly.count.android.sdk.internal.SessionReplayHost;
 import org.json.JSONException;
 import org.json.JSONObject;
 
 /**
- * Sends recording chunks to the server one by one, in the order they were made. A chunk waits in a file until it is
- * sent, so chunks that were not sent before the app closed are sent by the next start. A recording the server puts off
- * waits on its own, while the others go on.
+ * Has the SDK send recording chunks to the server one by one, in the order they were made. A chunk waits in a file until
+ * the server is done with it, so chunks that were not sent before the app closed are sent by the next start. A recording the
+ * server puts off waits on its own, for longer each time, while the others go on. After any other answer, or none, nothing is
+ * sent for a while, also for longer each time.
  */
 final class SessionReplayUploader {
-    static final String ENDPOINT_CHUNK = "/v2/session-replays/chunk";
+    static final String ENDPOINT_CHUNK = "/i/session-replays/chunk";
+    /** The oldest chunks go when more than this many wait, or when they are together larger than this */
     static final int MAX_JOBS = 400;
+    static final long MAX_BYTES = 20L * 1024 * 1024;
     static final long RETRY_NOT_READY_SECONDS = 10;
-    static final long RETRY_NETWORK_ERROR_SECONDS = 30;
-    static final long RETRY_DEFAULT_SECONDS = 60;
+    static final long RETRY_NO_ANSWER_SECONDS = 30;
+    static final long RETRY_PUT_OFF_SECONDS = 60;
     static final long RETRY_MAX_SECONDS = 3600;
     static final long MAX_AGE_MS = 7L * 24 * 60 * 60 * 1000;
 
     private static final String JOB_FILE_EXTENSION = ".srjob";
-    private static final int MAX_REPLY_BYTES = 65_536;
-    private static final String UTF_8 = "UTF-8";
-    private static final String CRLF = "\r\n";
 
     private final File directory;
     private final SessionReplayHost host;
@@ -54,10 +51,16 @@ final class SessionReplayUploader {
     private final List<Job> jobs = new ArrayList<>();
     // until when each recording the server put off waits, by its ID
     private final Map<String, Long> putOffUntilMs = new HashMap<>();
-    // the device IDs merged into another one in this run, for chunks recorded before the merge that come after it
-    private final Map<String, String> mergedInto = new HashMap<>();
+    // how many seconds the last wait of each of them was, until a chunk of it arrives
+    private final Map<String, Long> lastPutOffSeconds = new HashMap<>();
+    // how long the last wait for the server was, 0 since it answered
+    private long noAnswerSeconds;
+    // the recordings that got no answer the last time, which go after the others
+    private final Set<String> unanswered = new HashSet<>();
+    // the device IDs merged into another one in this run and not used again, for chunks recorded before the merge that come after it
+    private final Map<String, DeviceIdentity> mergedInto = new HashMap<>();
     private final long notReadyDelayMs;
-    // nothing is sent before this time, so that the consent of this run reaches the server before a chunk does
+    // nothing is sent before this time, so that the settings of this run can still drop a chunk that shows more than they allow
     private final long notBeforeMs;
     private boolean isSending;
     private int generation;
@@ -66,9 +69,16 @@ final class SessionReplayUploader {
     // set at once by a stop that removes the chunks, so that a chunk still queued is not stored either
     private final AtomicBoolean isRemoving = new AtomicBoolean(false);
     private final AtomicReference<ScheduledFuture<?>> pendingRetry = new AtomicReference<>();
-    // the connection of the chunk that is being sent, and how many times sending was cancelled, read by the thread that cancels
-    private final AtomicReference<HttpURLConnection> sending = new AtomicReference<>();
-    private final AtomicInteger cancelCount = new AtomicInteger();
+
+    /** What an answer means for the chunk that was sent */
+    enum Outcome {
+        /** The server is done with the chunk: it has it, or does not need it */
+        DELIVERED,
+        /** The recording of the chunk waits, the others go on */
+        PUT_OFF,
+        /** Any other answer, or none: the chunk stays, and nothing is sent for a while */
+        NO_ANSWER
+    }
 
     /** A chunk that waits to be sent; the chunk itself stays in its file */
     private static final class Job {
@@ -79,10 +89,13 @@ final class SessionReplayUploader {
         long chunkStart;
         long chunkEnd;
         String meta;
-        String deviceId;
+        // the device ID of the user who was recorded, null while it was a temporary one
+        DeviceIdentity deviceId;
         // the app it was recorded for and what was hidden in it, or null when that is not known
         JSONObject owner;
         long created;
+        // the size of the chunk, compressed
+        long bytes;
         File file;
     }
 
@@ -125,25 +138,31 @@ final class SessionReplayUploader {
     }
 
     /**
-     * How long to wait before a chunk is sent again.
+     * What an answer means for the chunk that was sent. Only a JSON object with "result" and a status that says it went well
+     * is the server's word that it is done with the chunk. A page of a proxy, a login page or an error is not.
      *
-     * @return 0 when the chunk arrived, a number of seconds to wait, or -1 when the server refused the recording
+     * @param status the HTTP status, 0 when no answer came
+     * @param reply the JSON object the server answered with, or null when there is none
+     * @return what it means
      */
-    static long retryDelaySeconds(int status, @Nullable JSONObject reply) {
-        if (status >= 200 && status < 300) {
-            return 0;
+    @NonNull static Outcome outcomeOf(int status, @Nullable JSONObject reply) {
+        if (status == 409 || status == 429) {
+            return Outcome.PUT_OFF;
         }
-        if (status == 0) {
-            return RETRY_NETWORK_ERROR_SECONDS;
-        }
+        return status >= 200 && status < 300 && reply != null && reply.has("result") ? Outcome.DELIVERED : Outcome.NO_ANSWER;
+    }
 
-        double retryAfter = reply != null ? reply.optDouble("retry_after", Double.NaN) : Double.NaN;
-        boolean hasRetryAfter = !Double.isNaN(retryAfter);
-        if (status == 429 || status >= 500 || (status == 409 && hasRetryAfter)) {
-            double delay = hasRetryAfter && retryAfter > 0 ? retryAfter : RETRY_DEFAULT_SECONDS;
-            return Math.max(1, Math.min(RETRY_MAX_SECONDS, Math.round(delay)));
-        }
-        return -1;
+    /**
+     * How long a recording waits that the server put off.
+     *
+     * @param reply the JSON object the server answered with, or null when there is none
+     * @param lastSeconds how long its last wait was, 0 when this is the first one
+     * @return the time the server asked for, or twice the last one when that is longer, in seconds
+     */
+    static long putOffSeconds(@Nullable JSONObject reply, long lastSeconds) {
+        double retryAfter = reply != null ? reply.optDouble("retry_after", 0) : 0;
+        long asked = retryAfter > 0 ? Math.max(1, Math.round(retryAfter)) : RETRY_PUT_OFF_SECONDS;
+        return Math.min(RETRY_MAX_SECONDS, Math.max(asked, 2 * lastSeconds));
     }
 
     /**
@@ -153,16 +172,16 @@ final class SessionReplayUploader {
      * @param deviceId the device ID of the user who was recorded, null while it is temporary; the chunk is sent under it
      * @param meta the fields of the recording, the same for each of its chunks
      */
-    void addChunk(@NonNull byte[] chunk, @Nullable String deviceId, @NonNull String recordingId, @NonNull String stream, int sequence, boolean isFinal, long chunkStart, long chunkEnd, @NonNull String meta) {
+    void addChunk(@NonNull byte[] chunk, @Nullable DeviceIdentity deviceId, @NonNull String recordingId, @NonNull String stream, int sequence, boolean isFinal, long chunkStart, long chunkEnd, @NonNull String meta) {
         addChunk(chunk, deviceId, recordingId, stream, sequence, isFinal, chunkStart, chunkEnd, meta, null);
     }
 
     /**
-     * Queues one chunk, as {@link #addChunk(byte[], String, String, String, int, boolean, long, long, String)}.
+     * Queues one chunk, as {@link #addChunk(byte[], DeviceIdentity, String, String, int, boolean, long, long, String)}.
      *
      * @param owner the "app_key" it was recorded for, and what was hidden in it as "privacy"
      */
-    void addChunk(@NonNull final byte[] chunk, @Nullable String deviceId, @NonNull String recordingId, @NonNull String stream, int sequence, boolean isFinal, long chunkStart, long chunkEnd, @NonNull String meta, @Nullable JSONObject owner) {
+    void addChunk(@NonNull final byte[] chunk, @Nullable DeviceIdentity deviceId, @NonNull String recordingId, @NonNull String stream, int sequence, boolean isFinal, long chunkStart, long chunkEnd, @NonNull String meta, @Nullable JSONObject owner) {
         if (chunk.length == 0) {
             return;
         }
@@ -177,8 +196,9 @@ final class SessionReplayUploader {
         job.meta = meta;
         job.owner = owner;
         job.created = System.currentTimeMillis();
+        job.bytes = chunk.length;
         // the chunk belongs to the user who was recorded, also when the device ID changes before it is sent
-        job.deviceId = deviceId != null && !deviceId.isEmpty() ? deviceId : null;
+        job.deviceId = deviceId;
 
         execute(new Runnable() {
             @Override public void run() {
@@ -186,21 +206,12 @@ final class SessionReplayUploader {
                     return;
                 }
                 job.deviceId = currentIdOf(job.deviceId);
-                while (jobs.size() >= MAX_JOBS) {
-                    // the oldest waiting chunk makes room, unless it is the one being sent
-                    int oldest = isSending ? 1 : 0;
-                    if (oldest >= jobs.size()) {
-                        break;
-                    }
-                    host.log().w("[SessionReplayUploader] too many recording chunks are waiting, the oldest one is dropped");
-                    forgetJob(oldest);
-                }
-
                 if (!persistJob(job, chunk)) {
                     host.log().w("[SessionReplayUploader] a recording chunk could not be stored and is dropped, sequence: [" + job.sequence + "]");
                     return;
                 }
                 jobs.add(job);
+                forgetWhatIsTooMuch();
                 sendNext();
             }
         });
@@ -212,25 +223,35 @@ final class SessionReplayUploader {
      * @param oldDeviceId the device ID before the merge
      * @param newDeviceId the device ID the user goes on with
      */
-    void mergeDeviceId(@NonNull final String oldDeviceId, @NonNull final String newDeviceId) {
+    void mergeDeviceId(@NonNull final String oldDeviceId, @NonNull final DeviceIdentity newDeviceId) {
         execute(new Runnable() {
             @Override public void run() {
-                for (Map.Entry<String, String> merged : mergedInto.entrySet()) {
-                    if (merged.getValue().equals(oldDeviceId)) {
+                for (Map.Entry<String, DeviceIdentity> merged : mergedInto.entrySet()) {
+                    if (merged.getValue().id.equals(oldDeviceId)) {
                         merged.setValue(newDeviceId);
                     }
                 }
                 mergedInto.put(oldDeviceId, newDeviceId);
-                mergedInto.remove(newDeviceId);
+                mergedInto.remove(newDeviceId.id);
 
                 for (Job job : jobs) {
-                    if (oldDeviceId.equals(job.deviceId)) {
+                    if (job.deviceId != null && job.deviceId.id.equals(oldDeviceId)) {
                         job.deviceId = newDeviceId;
                         rewriteHeader(job);
                     }
                 }
             }
         });
+    }
+
+    /**
+     * A device ID is the one in use from now on. When it was merged into another one before, that is over: only the chunks
+     * added until now are sent under the other one.
+     *
+     * @param deviceId the device ID
+     */
+    void useDeviceId(@NonNull final String deviceId) {
+        execute(() -> mergedInto.remove(deviceId));
     }
 
     /**
@@ -260,32 +281,13 @@ final class SessionReplayUploader {
     }
 
     /** The device ID the user of the given one goes on with after the merges of this run */
-    @Nullable private String currentIdOf(@Nullable String deviceId) {
-        String merged = mergedInto.get(deviceId);
+    @Nullable private DeviceIdentity currentIdOf(@Nullable DeviceIdentity deviceId) {
+        DeviceIdentity merged = deviceId != null ? mergedInto.get(deviceId.id) : null;
         return merged != null ? merged : deviceId;
     }
 
     /**
-     * Drops every chunk that waits to be sent, also from disk, and cancels the one that is being sent. The uploader goes
-     * on with chunks that come later.
-     */
-    void removeAll() {
-        cancelSending();
-        execute(new Runnable() {
-            @Override public void run() {
-                generation++;
-                isSending = false;
-                mergedInto.clear();
-                putOffUntilMs.clear();
-                while (!jobs.isEmpty()) {
-                    forgetJob(0);
-                }
-            }
-        });
-    }
-
-    /**
-     * Stops sending and takes no more chunks.
+     * Stops sending and takes no more chunks. One that is being sent still arrives.
      *
      * @param removeChunks true to delete the chunks that wait, also from disk; false to leave them on disk for the
      * uploader of the next start
@@ -294,7 +296,6 @@ final class SessionReplayUploader {
         isStopped.set(true);
         if (removeChunks) {
             isRemoving.set(true);
-            cancelSending();
         }
         cancelRetry(pendingRetry.getAndSet(null));
         execute(new Runnable() {
@@ -317,15 +318,6 @@ final class SessionReplayUploader {
         }
     }
 
-    /** Ends the connection of the chunk that is being sent, whose answer is then not waited for. Can be called from any thread. */
-    private void cancelSending() {
-        cancelCount.incrementAndGet();
-        HttpURLConnection connection = sending.get();
-        if (connection != null) {
-            connection.disconnect();
-        }
-    }
-
     /** Runs work on the upload thread, unless the uploader was shut down */
     private void execute(@NonNull Runnable work) {
         try {
@@ -336,6 +328,19 @@ final class SessionReplayUploader {
     }
 
     // Storage
+
+    /**
+     * Deletes the files of the chunks that wait at once, also while the thread of the uploader still waits for an answer, so
+     * that the next start does not find them. For a background thread, with a stop that removes the chunks.
+     */
+    void deleteFiles() {
+        File[] files = directory.listFiles();
+        for (File file : files != null ? files : new File[0]) {
+            if (file.getName().endsWith(JOB_FILE_EXTENSION)) {
+                SessionReplayChunkFiles.delete(file);
+            }
+        }
+    }
 
     /** Reads the chunks waiting on disk from an earlier run, oldest first */
     private void restoreJobs() {
@@ -412,8 +417,10 @@ final class SessionReplayUploader {
         header.put("ct1", job.chunkEnd);
         header.put("meta", job.meta);
         header.put("created", job.created);
+        header.put("bytes", job.bytes);
         if (job.deviceId != null) {
-            header.put("device_id", job.deviceId);
+            header.put("device_id", job.deviceId.id);
+            header.put("device_id_type", job.deviceId.type.name());
         }
         if (job.owner != null) {
             header.put("owner", job.owner);
@@ -437,11 +444,12 @@ final class SessionReplayUploader {
             job.chunkEnd = header.optLong("ct1", 0);
             job.meta = header.getString("meta");
             job.created = header.getLong("created");
-            job.deviceId = header.has("device_id") ? header.getString("device_id") : null;
+            job.bytes = header.optLong("bytes", 0);
+            job.deviceId = header.has("device_id") ? new DeviceIdentity(header.getString("device_id"), DeviceIdType.valueOf(header.getString("device_id_type"))) : null;
             job.owner = header.optJSONObject("owner");
             job.file = file;
             return job;
-        } catch (JSONException e) {
+        } catch (JSONException | IllegalArgumentException e) {
             return null;
         }
     }
@@ -455,14 +463,17 @@ final class SessionReplayUploader {
         jobs.remove(index);
     }
 
-    /** Drops every waiting chunk of a recording */
-    private void forgetRecording(@NonNull String recordingId) {
-        for (int index = jobs.size() - 1; index >= 0; index--) {
-            if (jobs.get(index).recordingId.equals(recordingId)) {
-                forgetJob(index);
-            }
+    /** Drops the oldest chunks while more or larger ones wait than may. The newest one stays, whatever its size. */
+    private void forgetWhatIsTooMuch() {
+        long bytes = 0;
+        for (Job job : jobs) {
+            bytes += job.bytes;
         }
-        putOffUntilMs.remove(recordingId);
+        while (jobs.size() > 1 && (jobs.size() > MAX_JOBS || bytes > MAX_BYTES)) {
+            host.log().w("[SessionReplayUploader] too much is waiting, the oldest recording chunk is dropped, count: [" + jobs.size() + "], bytes: [" + bytes + "]");
+            bytes -= jobs.get(0).bytes;
+            forgetJob(0);
+        }
     }
 
     /** Drops the chunks that waited for too long */
@@ -487,11 +498,6 @@ final class SessionReplayUploader {
         if (retry != null) {
             retry.cancel(false);
         }
-    }
-
-    /** Goes on with the waiting chunks after the given seconds */
-    private void retryAfter(long seconds) {
-        retryAfterMs(seconds * 1000);
     }
 
     /**
@@ -521,7 +527,10 @@ final class SessionReplayUploader {
         }
     }
 
-    /** The first waiting chunk of this app whose recording the server did not put off, or null when every one waits */
+    /**
+     * The first waiting chunk of this app whose recording the server did not put off, or null when every one waits. A
+     * recording that got no answer goes after the others, as what stands before the server can hold back only that one.
+     */
     @Nullable private Job nextJob() {
         long now = System.currentTimeMillis();
         for (Iterator<Long> until = putOffUntilMs.values().iterator(); until.hasNext(); ) {
@@ -529,12 +538,21 @@ final class SessionReplayUploader {
                 until.remove();
             }
         }
+        Job unansweredJob = null;
         for (Job job : jobs) {
-            if (!putOffUntilMs.containsKey(job.recordingId) && isOfThisApp(job)) {
+            if (putOffUntilMs.containsKey(job.recordingId) || !isOfThisApp(job)) {
+                continue;
+            }
+            if (!unanswered.contains(job.recordingId)) {
                 return job;
             }
+            if (unansweredJob == null) {
+                unansweredJob = job;
+            }
         }
-        return null;
+        // each of them had its turn
+        unanswered.clear();
+        return unansweredJob;
     }
 
     /** Sends the first chunk that can go when the SDK is ready, and goes on with the next one */
@@ -562,12 +580,6 @@ final class SessionReplayUploader {
             return;
         }
 
-        String deviceId = job.deviceId != null ? job.deviceId : host.deviceId();
-        if (!isReadyToSend(deviceId)) {
-            retryAfterMs(notReadyDelayMs);
-            return;
-        }
-
         byte[] chunk = SessionReplayChunkFiles.readChunk(job.file);
         if (chunk.length == 0) {
             forgetJob(jobs.indexOf(job));
@@ -576,131 +588,96 @@ final class SessionReplayUploader {
             return;
         }
 
-        if (onAnswer(job, chunk.length, send(job, chunk, deviceId))) {
+        ServerAnswer answer = send(job, chunk);
+        if (answer == null) {
+            // the SDK may send nothing now
+            retryAfterMs(notReadyDelayMs);
+            return;
+        }
+        if (onAnswer(job, chunk.length, answer)) {
             isSending = false;
             sendNext();
         }
     }
 
     /**
-     * Acts on what the server answered to a chunk: waits to send it again, puts off its recording, drops a refused recording, or forgets the sent chunk.
+     * Acts on the answer to a chunk: forgets a chunk the server is done with, puts off its recording, or waits before
+     * anything is sent. Each wait is at least twice as long as the one before it.
      *
      * @return true when the next chunk can be sent now
      */
-    private boolean onAnswer(@NonNull Job job, int chunkBytes, @NonNull Answer answer) {
-        long delay = retryDelaySeconds(answer.status, answer.reply);
-        if (delay > 0) {
-            host.log().d("[SessionReplayUploader] recording chunk will be sent again, sequence: [" + job.sequence + "], statusCode: [" + answer.status + "], retryInSeconds: [" + delay + "]");
-            if (answer.status == 409 || answer.status == 429) {
-                // only this recording has to wait
-                putOffUntilMs.put(job.recordingId, System.currentTimeMillis() + delay * 1000);
+    private boolean onAnswer(@NonNull Job job, int chunkBytes, @NonNull ServerAnswer answer) {
+        JSONObject reply = jsonOf(answer);
+        Outcome outcome = outcomeOf(answer.status, reply);
+        if (outcome != Outcome.NO_ANSWER) {
+            noAnswerSeconds = 0;
+            // the server is there, so something holds back only the recordings that got no answer
+            for (String recordingId : unanswered) {
+                putOff(recordingId, null);
+            }
+            unanswered.clear();
+        }
+
+        switch (outcome) {
+            case DELIVERED:
+                host.log().d("[SessionReplayUploader] recording chunk sent, sequence: [" + job.sequence + "], bytes: [" + chunkBytes + "]");
+                forgetJob(jobs.indexOf(job));
+                lastPutOffSeconds.remove(job.recordingId);
                 return true;
-            }
-            retryAfter(delay);
-            return false;
-        }
-
-        if (delay < 0) {
-            String reason = answer.reply != null ? answer.reply.optString("error", "") : "";
-            host.log().w("[SessionReplayUploader] the server refused the recording, its waiting chunks are dropped, statusCode: [" + answer.status + "], reason: [" + reason + "]");
-            forgetRecording(job.recordingId);
-        } else {
-            host.log().d("[SessionReplayUploader] recording chunk sent, sequence: [" + job.sequence + "], bytes: [" + chunkBytes + "]");
-            int index = jobs.indexOf(job);
-            if (index >= 0) {
-                forgetJob(index);
-            }
-        }
-        return true;
-    }
-
-    /** Whether the SDK can send a chunk of the given user now: it knows the server, networking is on and the consent is given */
-    private boolean isReadyToSend(@Nullable String deviceId) {
-        return !isEmpty(host.serverUrl()) && !isEmpty(host.appKey()) && !isEmpty(deviceId) && host.isNetworkingAllowed() && host.isConsentGiven();
-    }
-
-    /** What the server answered to a chunk: its status, 0 when there was no answer, and its JSON */
-    private static final class Answer {
-        final int status;
-        @Nullable final JSONObject reply;
-
-        Answer(int status, @Nullable JSONObject reply) {
-            this.status = status;
-            this.reply = reply;
+            case PUT_OFF:
+                long delay = putOff(job.recordingId, reply);
+                host.log().d("[SessionReplayUploader] the server puts the recording off, sequence: [" + job.sequence + "], statusCode: [" + answer.status + "], retryInSeconds: [" + delay + "]");
+                return true;
+            default:
+                unanswered.add(job.recordingId);
+                noAnswerSeconds = noAnswerSeconds == 0 ? RETRY_NO_ANSWER_SECONDS : Math.min(RETRY_MAX_SECONDS, noAnswerSeconds * 2);
+                host.log().d("[SessionReplayUploader] the server did not take a recording chunk, nothing is sent for now, sequence: [" + job.sequence + "], statusCode: [" + answer.status + "], retryInSeconds: [" + noAnswerSeconds + "]");
+                retryAfterMs(noAnswerSeconds * 1000);
+                return false;
         }
     }
 
-    /** Sends one chunk and waits for the answer of the server */
-    @NonNull private Answer send(@NonNull Job job, @NonNull byte[] chunk, @NonNull String deviceId) {
-        HttpURLConnection connection = null;
-        final int cancelCountAtStart = cancelCount.get();
-        int previousSocketTag = TrafficStats.getThreadStatsTag();
-        TrafficStats.setThreadStatsTag(host.socketTag());
-        try {
-            String query = "app_key=" + encode(host.appKey()) + "&device_id=" + encode(deviceId) + "&rid=" + encode(job.recordingId) + "&stream=" + encode(job.stream)
-                + "&seq=" + job.sequence + "&final=" + (job.isFinal ? 1 : 0) + "&ct0=" + job.chunkStart + "&ct1=" + job.chunkEnd + "&t=" + System.currentTimeMillis();
-            connection = host.openConnection(new URL(host.serverUrl() + ENDPOINT_CHUNK + "?" + host.signedQuery(query)));
-            sending.set(connection);
-            if (cancelCountAtStart != cancelCount.get()) {
-                return new Answer(0, null);
-            }
+    /**
+     * Lets a recording wait on its own while the others go on, for longer each time until a chunk of it arrives.
+     *
+     * @param reply the JSON object the server answered with, or null when there is none
+     * @return how long it waits, in seconds
+     */
+    private long putOff(@NonNull String recordingId, @Nullable JSONObject reply) {
+        Long lastSeconds = lastPutOffSeconds.get(recordingId);
+        long seconds = putOffSeconds(reply, lastSeconds != null ? lastSeconds : 0);
+        lastPutOffSeconds.put(recordingId, seconds);
+        putOffUntilMs.put(recordingId, System.currentTimeMillis() + seconds * 1000);
+        return seconds;
+    }
 
-            String boundary = "cly" + UUID.randomUUID().toString().replace("-", "");
-            ByteArrayOutputStream body = new ByteArrayOutputStream(chunk.length + job.meta.length() + 512);
-            body.write(("--" + boundary + CRLF + "Content-Disposition: form-data; name=\"meta\"" + CRLF + CRLF).getBytes(UTF_8));
-            body.write(job.meta.getBytes(UTF_8));
-            body.write((CRLF + "--" + boundary + CRLF + "Content-Disposition: form-data; name=\"chunk\"; filename=\"chunk.gz\"" + CRLF + "Content-Type: application/gzip" + CRLF + CRLF).getBytes(UTF_8));
-            body.write(chunk);
-            body.write((CRLF + "--" + boundary + "--" + CRLF).getBytes(UTF_8));
-
-            connection.setRequestMethod("POST");
-            connection.setDoOutput(true);
-            connection.setRequestProperty("Content-Type", "multipart/form-data; boundary=" + boundary);
-            connection.setFixedLengthStreamingMode(body.size());
-            try (OutputStream output = connection.getOutputStream()) {
-                body.writeTo(output);
-                output.flush();
-            }
-
-            int status = connection.getResponseCode();
-            return new Answer(status, readReply(connection, status));
-        } catch (Exception e) {
-            return new Answer(0, null);
-        } finally {
-            TrafficStats.setThreadStatsTag(previousSocketTag);
-            sending.set(null);
-            if (connection != null) {
-                connection.disconnect();
-            }
+    /**
+     * Has the SDK send one chunk, and waits for the answer of the server.
+     *
+     * @return the answer, or null when the SDK may send nothing now
+     */
+    @Nullable private ServerAnswer send(@NonNull Job job, @NonNull byte[] chunk) {
+        DeviceIdentity deviceId = job.deviceId != null ? job.deviceId : host.deviceId();
+        if (deviceId == null) {
+            return null;
         }
+        Map<String, String> fields = new LinkedHashMap<>();
+        fields.put("rid", job.recordingId);
+        fields.put("stream", job.stream);
+        fields.put("seq", String.valueOf(job.sequence));
+        fields.put("final", job.isFinal ? "1" : "0");
+        fields.put("ct0", String.valueOf(job.chunkStart));
+        fields.put("ct1", String.valueOf(job.chunkEnd));
+        fields.put("meta", job.meta);
+        return host.sendFile(ENDPOINT_CHUNK, deviceId, fields, new RequestFile("chunk", "chunk.gz", "application/gzip", chunk));
     }
 
     /** The JSON the server answered with, or null when there is none */
-    @Nullable private static JSONObject readReply(@NonNull HttpURLConnection connection, int status) {
-        try (InputStream input = status >= 400 ? connection.getErrorStream() : connection.getInputStream()) {
-            if (input == null) {
-                return null;
-            }
-            ByteArrayOutputStream text = new ByteArrayOutputStream();
-            byte[] buffer = new byte[1024];
-            int read = input.read(buffer);
-            while (read != -1 && text.size() < MAX_REPLY_BYTES) {
-                text.write(buffer, 0, read);
-                read = input.read(buffer);
-            }
-            return new JSONObject(text.toString(UTF_8));
-        } catch (Exception e) {
+    @Nullable private static JSONObject jsonOf(@NonNull ServerAnswer answer) {
+        try {
+            return new JSONObject(answer.text);
+        } catch (JSONException e) {
             return null;
         }
-    }
-
-    /** Whether a text is missing or empty */
-    private static boolean isEmpty(@Nullable String value) {
-        return value == null || value.isEmpty();
-    }
-
-    /** A value encoded for a URL */
-    @NonNull private static String encode(@NonNull String value) throws IOException {
-        return URLEncoder.encode(value, UTF_8);
     }
 }

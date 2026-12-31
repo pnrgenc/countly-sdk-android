@@ -17,7 +17,7 @@
         "push": false,
         "remote-config": false,
         "scrolls": false,
-        "session_replay": false,
+        "session-replay": false,
         "sessions": false,
         "star-rating": false,
         "users": false,
@@ -28,6 +28,7 @@
       "hour": "<masked>",
       "sdk_name": "java-native-android",
       "sdk_version": "<masked>",
+      "t": "0",
       "timestamp": "<masked>",
       "tz": "<masked>"
     }
@@ -43,6 +44,7 @@
       "location": "",
       "sdk_name": "java-native-android",
       "sdk_version": "<masked>",
+      "t": "0",
       "timestamp": "<masked>",
       "tz": "<masked>"
     }
@@ -65,7 +67,7 @@
         "push": false,
         "remote-config": false,
         "scrolls": false,
-        "session_replay": false,
+        "session-replay": false,
         "sessions": true,
         "star-rating": false,
         "users": false,
@@ -76,6 +78,7 @@
       "hour": "<masked>",
       "sdk_name": "java-native-android",
       "sdk_version": "<masked>",
+      "t": "0",
       "timestamp": "<masked>",
       "tz": "<masked>"
     }
@@ -106,6 +109,7 @@
       },
       "sdk_name": "java-native-android",
       "sdk_version": "<masked>",
+      "t": "0",
       "timestamp": "<masked>",
       "tz": "<masked>"
     }
@@ -133,6 +137,7 @@
       "hour": "<masked>",
       "sdk_name": "java-native-android",
       "sdk_version": "<masked>",
+      "t": "0",
       "timestamp": "<masked>",
       "tz": "<masked>"
     }
@@ -155,7 +160,7 @@
         "push": false,
         "remote-config": false,
         "scrolls": false,
-        "session_replay": false,
+        "session-replay": false,
         "sessions": true,
         "star-rating": false,
         "users": false,
@@ -166,6 +171,7 @@
       "hour": "<masked>",
       "sdk_name": "java-native-android",
       "sdk_version": "<masked>",
+      "t": "0",
       "timestamp": "<masked>",
       "tz": "<masked>"
     }
@@ -182,6 +188,7 @@
       "sdk_name": "java-native-android",
       "sdk_version": "<masked>",
       "session_duration": "<masked>",
+      "t": "0",
       "timestamp": "<masked>",
       "tz": "<masked>"
     }
